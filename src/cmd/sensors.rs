@@ -44,14 +44,7 @@ fn render(conn: &mut Conn, args: &SensorsArgs) -> Result<(), String> {
     let records = conn.collect_sdrs()?;
     let sensor_count = records
         .iter()
-        .filter(|record| {
-            matches!(
-                &record.contents,
-                RecordContents::FullSensor(_)
-                    | RecordContents::CompactSensor(_)
-                    | RecordContents::EventOnlySensor(_)
-            )
-        })
+        .filter(|record| is_readable_sensor_record(&record.contents))
         .count();
     if interactive {
         eprintln!(
@@ -174,28 +167,8 @@ fn render(conn: &mut Conn, args: &SensorsArgs) -> Result<(), String> {
                     },
                 );
             }
-            RecordContents::EventOnlySensor(sensor) => {
-                let ty = sensor.ty.to_string();
-                let name = sensor.id_string.to_string();
-                if !matches_text(args, &ty, &name) {
-                    continue;
-                }
-                add_discrete(
-                    conn,
-                    args,
-                    &mut discrete,
-                    &mut hidden_discrete,
-                    &mut counts,
-                    manufacturer_id,
-                    DiscreteSensor {
-                        ty: sensor.ty,
-                        type_name: ty,
-                        name,
-                        event_code: sensor.event_reading_type_code,
-                        key: &sensor.key,
-                    },
-                );
-            }
+            // Event-Only records (SDR type 03h, IPMI 2.0 §43.3) exist only to
+            // label SEL events and do not support Get Sensor Reading.
             _ => {}
         }
     }
@@ -732,24 +705,18 @@ pub fn health_summary(conn: &mut Conn) -> Result<Counts, String> {
                         .unwrap_or(Status::Unknown),
                 );
             }
-            RecordContents::EventOnlySensor(sensor) => {
-                let item = DiscreteSensor {
-                    ty: sensor.ty,
-                    type_name: String::new(),
-                    name: String::new(),
-                    event_code: sensor.event_reading_type_code,
-                    key: &sensor.key,
-                };
-                counts.tally(
-                    read_discrete(conn, &item, manufacturer_id)
-                        .map(|(status, _)| status)
-                        .unwrap_or(Status::Unknown),
-                );
-            }
+            // Event-Only records (SDR type 03h) cannot be polled via Get Sensor Reading.
             _ => {}
         }
     }
     Ok(counts)
+}
+
+fn is_readable_sensor_record(contents: &RecordContents) -> bool {
+    matches!(
+        contents,
+        RecordContents::FullSensor(_) | RecordContents::CompactSensor(_)
+    )
 }
 
 fn print_counts(counts: Counts) {
@@ -961,5 +928,36 @@ mod tests {
         assert!(!is_threshold(&EventReadingTypeCodes::SensorSpecific));
         assert!(!is_threshold(&EventReadingTypeCodes::Oem(0x70)));
         assert!(has_unknown_semantics(EventReadingTypeCodes::Oem(0x70)));
+    }
+
+    #[test]
+    fn excludes_event_only_records_from_readable_sensors() {
+        use ipmi_rs::storage::sdr::record::Record;
+
+        let raw = [
+            0x01, 0x00, // record ID
+            0x51, // SDR version 1.5
+            0x03, // Event-Only Record (type 03h)
+            16,   // body length
+            0x20, // owner ID
+            0x00, // LUN 0, channel 0
+            0x42, // sensor number
+            0x07, // entity ID
+            0x01, // entity instance
+            0x07, // sensor type: Processor
+            0x6F, // event/reading type code: Sensor-specific
+            0x00, // sharing1
+            0x00, // sharing2
+            0x00, // reserved
+            0x00, // OEM
+            0xC4, // ASCII, 4 bytes
+            b'C', b'P', b'U', b'0',
+        ];
+        let record = Record::parse(&raw).expect("valid Event-Only SDR");
+        assert!(matches!(
+            record.contents,
+            RecordContents::EventOnlySensor(_)
+        ));
+        assert!(!is_readable_sensor_record(&record.contents));
     }
 }
