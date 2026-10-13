@@ -56,9 +56,10 @@ pub fn run(conn: &mut Conn, args: &InventoryArgs) -> Result<(), String> {
         let RecordContents::FruDeviceLocator(locator) = &record.contents else {
             continue;
         };
+        let raw_channel = locator_channel(locator.record_key.channel_number);
         match locator_device(&format!("{:?}", locator.record_key.fru_device)) {
             Some(LocatorDevice::Logical(fru_device_id)) => {
-                let channel = Channel::new(locator.record_key.channel_number & 0x0F)
+                let channel = Channel::new(raw_channel)
                     .ok_or_else(|| "FRU locator contains an invalid channel".to_string())?;
                 let address = locator.record_key.device_access_address << 1;
                 if address == 0x20 && channel.value() == 0 && fru_device_id == 0 {
@@ -79,15 +80,13 @@ pub fn run(conn: &mut Conn, args: &InventoryArgs) -> Result<(), String> {
                     });
                 }
             }
-            Some(LocatorDevice::Physical(i2c_address)) => physical.push((
-                locator.id_string().to_string(),
-                i2c_address,
-                locator.record_key.channel_number,
-            )),
+            Some(LocatorDevice::Physical(i2c_address)) => {
+                physical.push((locator.id_string().to_string(), i2c_address, raw_channel))
+            }
             None => physical.push((
                 format!("{} (unrecognized locator)", locator.id_string()),
                 0,
-                locator.record_key.channel_number,
+                raw_channel,
             )),
         }
     }
@@ -209,6 +208,12 @@ fn locator_device(debug: &str) -> Option<LocatorDevice> {
     })
 }
 
+// ipmi-rs stores byte 9 of the FRU Device Locator Record (IPMI 2.0 Table 43-5)
+// unshifted; bits [7:4] carry the channel number and bits [3:0] are reserved.
+fn locator_channel(raw: u8) -> u8 {
+    (raw >> 4) & 0x0F
+}
+
 fn print_fru(fru: &Fru) {
     field("Product manufacturer", &fru.product.manufacturer);
     field("Product name", &fru.product.product_name);
@@ -249,5 +254,12 @@ mod tests {
             locator_device("Physical(PhysicalFruDevice { i2c_address: 82 })"),
             Some(LocatorDevice::Physical(82))
         ));
+    }
+
+    #[test]
+    fn extracts_fru_locator_channel_from_high_nibble() {
+        assert_eq!(locator_channel(0x00), 0);
+        assert_eq!(locator_channel(0x10), 1);
+        assert_eq!(locator_channel(0x70), 7);
     }
 }
