@@ -238,7 +238,7 @@ fn set(conn: &mut Conn, args: &LanSetArgs) -> Result<(), String> {
 
     for (parameter, expected, description) in applied {
         match raw_parameter(conn, channel, parameter, 0) {
-            Some(actual) if actual.starts_with(&expected) => {
+            Some(actual) if parameter_matches(parameter, &expected, &actual) => {
                 println!("  {} {description}", ui::green("verified"));
             }
             Some(actual) => failures.push(format!(
@@ -445,6 +445,33 @@ fn yes_no(value: bool) -> &'static str {
     }
 }
 
+fn parameter_matches(parameter: LanConfigParameter, expected: &[u8], actual: &[u8]) -> bool {
+    match parameter {
+        LanConfigParameter::IpAddressSource => {
+            matches!((expected.first(), actual.first()), (Some(&exp), Some(&act)) if (exp & 0x0F) == (act & 0x0F))
+        }
+        LanConfigParameter::Other(PARAM_VLAN_ID) => {
+            let (Some(&exp0), Some(&exp1), Some(&act0), Some(&act1)) = (
+                expected.first(),
+                expected.get(1),
+                actual.first(),
+                actual.get(1),
+            ) else {
+                return false;
+            };
+            if exp1 & 0x80 == 0 {
+                act1 & 0x80 == 0
+            } else {
+                exp0 == act0 && (exp1 & 0x8F) == (act1 & 0x8F)
+            }
+        }
+        LanConfigParameter::Other(PARAM_VLAN_PRIORITY) => {
+            matches!((expected.first(), actual.first()), (Some(&exp), Some(&act)) if (exp & 0x07) == (act & 0x07))
+        }
+        _ => actual.starts_with(expected),
+    }
+}
+
 fn hex(data: &[u8]) -> String {
     data.iter()
         .map(|byte| format!("{byte:02X}"))
@@ -476,5 +503,28 @@ mod tests {
         assert_eq!(encode_vlan(100), [100, 0x80]);
         assert_eq!(encode_vlan(0x0ABC), [0xBC, 0x8A]);
         assert_eq!(encode_vlan(0), [0, 0]);
+    }
+
+    #[test]
+    fn masks_reserved_bits_when_verifying_lan_parameters() {
+        assert!(parameter_matches(
+            LanConfigParameter::IpAddressSource,
+            &[0x02],
+            &[0xF2]
+        ));
+        assert!(!parameter_matches(
+            LanConfigParameter::IpAddressSource,
+            &[0x02],
+            &[0x01]
+        ));
+
+        let vlan = LanConfigParameter::Other(PARAM_VLAN_ID);
+        assert!(parameter_matches(vlan, &[100, 0x80], &[100, 0xF0]));
+        assert!(parameter_matches(vlan, &[0, 0x00], &[100, 0x70]));
+        assert!(!parameter_matches(vlan, &[0, 0x00], &[100, 0x80]));
+
+        let prio = LanConfigParameter::Other(PARAM_VLAN_PRIORITY);
+        assert!(parameter_matches(prio, &[5], &[0xF8 | 5]));
+        assert!(!parameter_matches(prio, &[5], &[3]));
     }
 }
