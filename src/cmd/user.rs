@@ -373,9 +373,7 @@ fn password(
             first
         }
     };
-    if password.is_empty() || password.len() > 16 || !password.is_ascii() {
-        return Err("password must be 1-16 ASCII characters".to_string());
-    }
+    validate_password(&password)?;
     let mut data = vec![user_id, 0x02];
     data.extend_from_slice(&padded_16(password.as_bytes()));
     let response = conn
@@ -383,6 +381,17 @@ fn password(
         .map_err(|e| format!("Set User Password failed: {e}"))?;
     check(response.cc(), "Set User Password")?;
     println!("{} password updated", ui::green("OK:"));
+    Ok(())
+}
+
+fn validate_password(password: &str) -> Result<(), String> {
+    if password.is_empty()
+        || password.len() > 16
+        || !password.is_ascii()
+        || password.as_bytes().contains(&0)
+    {
+        return Err("password must be 1-16 ASCII characters without NUL bytes".to_string());
+    }
     Ok(())
 }
 
@@ -516,5 +525,15 @@ mod tests {
         assert_eq!(short_disable, [2, 0x00]);
         assert_eq!(&full_disable[..2], &[2, 0x00]);
         assert!(full_disable[2..].iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn rejects_nul_bytes_and_invalid_lengths_in_passwords() {
+        assert!(validate_password("calvin").is_ok());
+        assert!(validate_password("1234567890123456").is_ok());
+        assert!(validate_password("").is_err());
+        assert!(validate_password("12345678901234567").is_err());
+        assert!(validate_password("sec\0ret").is_err());
+        assert!(validate_password("s\u{00E9}cret").is_err());
     }
 }
