@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use ipmi_rs::app::GetDeviceId;
-use ipmi_rs::connection::{Address, Channel};
+use ipmi_rs::connection::{Address, Channel, LogicalUnit};
 use ipmi_rs::storage::sdr::record::RecordContents;
 
 use crate::cli::InventoryArgs;
@@ -50,7 +50,7 @@ pub fn run(conn: &mut Conn, args: &InventoryArgs) -> Result<(), String> {
     }];
     let mut physical = Vec::new();
     let mut seen = HashSet::new();
-    seen.insert((None, 0u8, 0u8));
+    seen.insert((None, 0u8, 0u8, 0u8));
 
     for record in &records {
         let RecordContents::FruDeviceLocator(locator) = &record.contents else {
@@ -62,11 +62,16 @@ pub fn run(conn: &mut Conn, args: &InventoryArgs) -> Result<(), String> {
                 let channel = Channel::new(raw_channel)
                     .ok_or_else(|| "FRU locator contains an invalid channel".to_string())?;
                 let address = locator.record_key.device_access_address << 1;
-                if address == 0x20 && channel.value() == 0 && fru_device_id == 0 {
+                let lun = locator.record_key.lun;
+                if address == 0x20
+                    && channel.value() == 0
+                    && lun == LogicalUnit::Zero
+                    && fru_device_id == 0
+                {
                     frus[0].name = locator.id_string().to_string();
                     continue;
                 }
-                let key = (Some(address), channel.value(), fru_device_id);
+                let key = (Some(address), channel.value(), lun.value(), fru_device_id);
                 if seen.insert(key) {
                     frus.push(LocatedFru {
                         id: fru_device_id,
@@ -74,7 +79,7 @@ pub fn run(conn: &mut Conn, args: &InventoryArgs) -> Result<(), String> {
                         target: Some(FruTarget {
                             address: Address(address),
                             channel,
-                            lun: locator.record_key.lun,
+                            lun,
                         }),
                         location: format!("IPMB 0x{address:02X}, channel {}", channel.value()),
                     });
@@ -101,14 +106,7 @@ pub fn run(conn: &mut Conn, args: &InventoryArgs) -> Result<(), String> {
             });
         }
     }
-    let selected = match args.fru_id {
-        Some(id) => frus
-            .iter()
-            .find(|fru| fru.id == id)
-            .into_iter()
-            .collect::<Vec<_>>(),
-        None => frus.iter().collect::<Vec<_>>(),
-    };
+    let selected = select_frus(&frus, args.fru_id);
     if args.raw.is_some() && selected.len() != 1 {
         return Err("raw export requires a single selected FRU".to_string());
     }
@@ -214,6 +212,13 @@ fn locator_channel(raw: u8) -> u8 {
     (raw >> 4) & 0x0F
 }
 
+fn select_frus(frus: &[LocatedFru], fru_id: Option<u8>) -> Vec<&LocatedFru> {
+    match fru_id {
+        Some(id) => frus.iter().filter(|fru| fru.id == id).collect(),
+        None => frus.iter().collect(),
+    }
+}
+
 fn print_fru(fru: &Fru) {
     field("Product manufacturer", &fru.product.manufacturer);
     field("Product name", &fru.product.product_name);
@@ -261,5 +266,36 @@ mod tests {
         assert_eq!(locator_channel(0x00), 0);
         assert_eq!(locator_channel(0x10), 1);
         assert_eq!(locator_channel(0x70), 7);
+    }
+
+    #[test]
+    fn selects_all_frus_matching_requested_id() {
+        let frus = vec![
+            LocatedFru {
+                id: 0,
+                name: "BMC FRU".to_string(),
+                target: None,
+                location: "BMC".to_string(),
+            },
+            LocatedFru {
+                id: 0,
+                name: "Satellite FRU".to_string(),
+                target: Some(FruTarget {
+                    address: Address(0xB0),
+                    channel: Channel::Primary,
+                    lun: LogicalUnit::Zero,
+                }),
+                location: "IPMB 0xB0, channel 0".to_string(),
+            },
+            LocatedFru {
+                id: 1,
+                name: "PSU 1".to_string(),
+                target: None,
+                location: "BMC".to_string(),
+            },
+        ];
+        assert_eq!(select_frus(&frus, Some(0)).len(), 2);
+        assert_eq!(select_frus(&frus, Some(1)).len(), 1);
+        assert_eq!(select_frus(&frus, None).len(), 3);
     }
 }
