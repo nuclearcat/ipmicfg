@@ -210,23 +210,24 @@ impl Conn {
             ));
         }
 
-        let total_len = SDR_HEADER_LEN + header_response.data[4] as usize;
+        let total_len = sdr_total_len(record_id, header_response.data[4])?;
         let next_id = header_response.next_id;
         let mut data = header_response.data;
         while data.len() < total_len {
+            let offset = u8::try_from(data.len()).map_err(|_| {
+                format!(
+                    "Get SDR 0x{record_id:04X} offset {} exceeds u8 range",
+                    data.len()
+                )
+            })?;
             let remaining = total_len - data.len();
-            let mut requested = remaining.min(state.chunk_size);
+            let mut requested = remaining.min(state.chunk_size).min(u8::MAX as usize);
             let response = loop {
                 let response = self
                     .send_raw(
                         NetFn::Storage,
                         CMD_GET_SDR,
-                        sdr_request(
-                            state.reservation,
-                            record_id,
-                            data.len() as u8,
-                            requested as u8,
-                        ),
+                        sdr_request(state.reservation, record_id, offset, requested as u8),
                     )
                     .map_err(|error| {
                         format!(
@@ -352,6 +353,17 @@ struct SdrRead {
     data: Vec<u8>,
 }
 
+fn sdr_total_len(record_id: u16, body_len: u8) -> Result<usize, String> {
+    const MAX_SDR_LEN: usize = u8::MAX as usize + 1;
+    let total_len = SDR_HEADER_LEN + body_len as usize;
+    if total_len > MAX_SDR_LEN {
+        return Err(format!(
+            "Get SDR 0x{record_id:04X} declared length {total_len} exceeds {MAX_SDR_LEN}-byte offset limit"
+        ));
+    }
+    Ok(total_len)
+}
+
 fn sdr_request(reservation: u16, record_id: u16, offset: u8, count: u8) -> Vec<u8> {
     let mut request = Vec::with_capacity(6);
     request.extend_from_slice(&reservation.to_le_bytes());
@@ -390,5 +402,13 @@ mod tests {
         let response = parse_sdr_response(1, &[2, 0, 1, 0, 0x51, 1, 0x3A]).unwrap();
         assert_eq!(response.next_id, 2);
         assert_eq!(response.data, [1, 0, 0x51, 1, 0x3A]);
+    }
+
+    #[test]
+    fn rejects_sdr_length_exceeding_u8_offset_limit() {
+        assert_eq!(sdr_total_len(1, 59), Ok(64));
+        assert_eq!(sdr_total_len(1, 251), Ok(256));
+        assert!(sdr_total_len(1, 252).is_err());
+        assert!(sdr_total_len(1, 255).is_err());
     }
 }
