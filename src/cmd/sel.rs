@@ -269,36 +269,69 @@ fn read_entries(conn: &mut Conn) -> Result<(Vec<Entry>, RawEventData), String> {
         let next = record_id_from_raw(next_raw);
         let mut raw = [0u8; 16];
         raw.copy_from_slice(&response.data()[2..18]);
-        if raw[2] == 0x02 {
-            // Record the event data bytes before normalizing them, so an
-            // undecodable record can be shown exactly as the BMC reported it.
-            let id = u16::from_le_bytes([raw[0], raw[1]]);
-            raw_event_data.insert(id, [raw[13], raw[14], raw[15]]);
-            // IPMI 2.0 p. 29.7 assigns bits 7:6 to Event Data 2 and
-            // bits 5:4 to Event Data 3. ipmi-rs currently interprets those two
-            // selectors in the opposite order, so normalize the selector bits
-            // before asking it to parse the record. The event offset is intact.
-            raw[13] = swap_event_data_selectors(raw[13]);
-        }
-        let entry = Entry::parse(&raw).map_err(|error| {
-            format!(
-                "Get SEL Entry 0x{:04X}: invalid record: {error:?}",
-                record_id.value()
-            )
-        })?;
+        let actual_id = u16::from_le_bytes([raw[0], raw[1]]);
+        let entry = parse_sel_record(raw, &mut raw_event_data);
         entries.push(entry);
-        if next.is_last() {
+        if !step_pagination(&mut seen, record_id, actual_id, next)? {
             break;
-        }
-        if !seen.insert(next.value()) {
-            return Err(format!(
-                "SEL pagination loop detected at record 0x{:04X}",
-                next.value()
-            ));
         }
         record_id = next;
     }
     Ok((entries, raw_event_data))
+}
+
+fn parse_sel_record(mut raw: [u8; 16], raw_event_data: &mut RawEventData) -> Entry {
+    let id = u16::from_le_bytes([raw[0], raw[1]]);
+    if raw[2] == 0x02 {
+        // Record the event data bytes before normalizing them, so an
+        // undecodable record can be shown exactly as the BMC reported it.
+        raw_event_data.insert(id, [raw[13], raw[14], raw[15]]);
+        // IPMI 2.0 p. 29.7 assigns bits 7:6 to Event Data 2 and
+        // bits 5:4 to Event Data 3. ipmi-rs currently interprets those two
+        // selectors in the opposite order, so normalize the selector bits
+        // before asking it to parse the record. The event offset is intact.
+        raw[13] = swap_event_data_selectors(raw[13]);
+    }
+    if let Ok(entry) = Entry::parse(&raw) {
+        return entry;
+    }
+    if raw[2] == 0x02 {
+        // Retry with reserved generator channel numbers (0x0C/0x0D) cleared to
+        // channel 0 so a non-conforming generator field does not discard the
+        // event payload.
+        let mut sanitized = raw;
+        sanitized[8] &= 0x0F;
+        if let Ok(entry) = Entry::parse(&sanitized) {
+            return entry;
+        }
+    }
+    let mut data = [0u8; 13];
+    data.copy_from_slice(&raw[3..16]);
+    Entry::OemNotTimestamped {
+        record_id: record_id_from_raw(id),
+        ty: raw[2],
+        data,
+    }
+}
+
+fn step_pagination(
+    seen: &mut HashSet<u16>,
+    requested_id: RecordId,
+    actual_id: u16,
+    next: RecordId,
+) -> Result<bool, String> {
+    seen.insert(requested_id.value());
+    seen.insert(actual_id);
+    if next.is_last() {
+        return Ok(false);
+    }
+    if !seen.insert(next.value()) {
+        return Err(format!(
+            "SEL pagination loop detected at record 0x{:04X}",
+            next.value()
+        ));
+    }
+    Ok(true)
 }
 
 fn record_id_from_raw(value: u16) -> RecordId {
@@ -2159,5 +2192,48 @@ mod tests {
             recent,
             vec!["0x0001  2023-11-14T22:13:20Z  DIMM 1A uncorrectable ECC error (CSS component)"]
         );
+    }
+
+    #[test]
+    fn detects_pagination_cycles_to_first_record_and_tolerates_malformed_records() {
+        let mut seen = HashSet::new();
+        assert_eq!(
+            step_pagination(
+                &mut seen,
+                RecordId::FIRST,
+                0x0001,
+                RecordId::new(2).unwrap()
+            ),
+            Ok(true)
+        );
+        // A next pointer that wraps back to record 1 must be caught before
+        // reading record 1 a second time.
+        assert!(step_pagination(
+            &mut seen,
+            RecordId::new(2).unwrap(),
+            0x0002,
+            RecordId::new(1).unwrap()
+        )
+        .is_err());
+
+        // A System Event record whose generator channel is the reserved 0x0C
+        // still parses as a System Event after sanitizing the channel nibble.
+        let mut raw_event_data = RawEventData::new();
+        let reserved_channel = [
+            0x01, 0x00, 0x02, 0x00, 0x67, 0x3D, 0x65, 0x20, 0xC0, 0x04, 0x08, 0x01, 0x6F, 0x03,
+            0xFF, 0xFF,
+        ];
+        let parsed = parse_sel_record(reserved_channel, &mut raw_event_data);
+        assert!(matches!(parsed, Entry::System { .. }));
+        assert_eq!(entry_severity(&parsed), SelSeverity::Critical);
+
+        // A record with a reserved record type (0x05) falls back to an OEM
+        // dump instead of aborting the entire SEL read.
+        let reserved_type = [0x02, 0x00, 0x05, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+        let fallback = parse_sel_record(reserved_type, &mut raw_event_data);
+        assert!(matches!(
+            fallback,
+            Entry::OemNotTimestamped { ty: 0x05, .. }
+        ));
     }
 }
