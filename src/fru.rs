@@ -171,14 +171,18 @@ fn read_range(
     // Keep reads within conservative IPMB response-size limits. Sparse reads,
     // rather than a larger chunk, provide the significant latency reduction.
     const CHUNK: usize = 16;
+    let access_unit = access_unit.max(1);
+    if !start.is_multiple_of(access_unit) {
+        return Err(format!(
+            "FRU read offset {start} is not aligned to {access_unit}-byte access unit"
+        ));
+    }
     let mut out = Vec::with_capacity(length);
     let mut offset = start;
     let end = start.saturating_add(length);
 
     while offset < end {
-        let want = CHUNK.min(end - offset) as u8;
-        let off = (offset / access_unit) as u16;
-        let req = vec![fru_id, (off & 0xFF) as u8, (off >> 8) as u8, want];
+        let req = fru_read_request(fru_id, offset, end - offset, access_unit, CHUNK);
         let resp = send(conn, target, CMD_READ_FRU_DATA, req)
             .map_err(|e| format!("Read FRU Data failed at offset {offset}: {e}"))?;
         if resp.cc() != 0 {
@@ -187,21 +191,51 @@ fn read_range(
                 resp.cc()
             ));
         }
-        let data = resp.data();
-        if data.is_empty() {
+        let bytes = fru_returned_bytes(resp.data(), access_unit);
+        if bytes.is_empty() {
             break;
         }
-        let returned = data[0] as usize;
-        let bytes = &data[1..];
-        let take = returned.min(bytes.len());
-        if take == 0 {
-            break;
-        }
+        let take = bytes.len().min(end - offset);
         out.extend_from_slice(&bytes[..take]);
         offset += take;
     }
 
     Ok(out)
+}
+
+/// Build a Read FRU Data request payload.
+///
+/// Per IPMI 2.0 §34.2, both the offset and the count to read are in bytes or
+/// 16-bit words depending on the device's access unit from Get FRU Inventory
+/// Area Info.
+fn fru_read_request(
+    fru_id: u8,
+    offset: usize,
+    remaining_bytes: usize,
+    access_unit: usize,
+    max_chunk_bytes: usize,
+) -> Vec<u8> {
+    let access_unit = access_unit.max(1);
+    let max_units = (max_chunk_bytes / access_unit).max(1);
+    let want_units = remaining_bytes.div_ceil(access_unit).min(max_units) as u8;
+    let off = (offset / access_unit) as u16;
+    vec![fru_id, (off & 0xFF) as u8, (off >> 8) as u8, want_units]
+}
+
+/// Extract the payload bytes from a Read FRU Data response.
+///
+/// The leading count byte is in `access_unit`s (bytes or words); in word mode
+/// only complete words are accepted so the caller's byte offset stays aligned.
+fn fru_returned_bytes(data: &[u8], access_unit: usize) -> &[u8] {
+    let Some((&returned_units, bytes)) = data.split_first() else {
+        return &[];
+    };
+    let access_unit = access_unit.max(1);
+    let returned_bytes = (returned_units as usize)
+        .saturating_mul(access_unit)
+        .min(bytes.len());
+    let aligned_bytes = (returned_bytes / access_unit) * access_unit;
+    &bytes[..aligned_bytes]
 }
 
 fn send(
@@ -449,5 +483,24 @@ mod tests {
         assert_eq!(standard_area_offsets(&header, 128), [8, 24, 40]);
         assert!(standard_area_offsets(&[0; 8], 128).is_empty());
         assert_eq!(standard_area_offsets(&header, 25), [8]);
+    }
+
+    #[test]
+    fn scales_fru_read_requests_and_responses_by_access_unit() {
+        // Byte-addressed device: offset 8, 2 bytes remaining -> offset 8, count 2.
+        assert_eq!(fru_read_request(0, 8, 2, 1, 16), [0, 8, 0, 2]);
+        // Word-addressed device: offset 8 bytes = word 4, 2 bytes = 1 word, max 16 bytes = 8 words.
+        assert_eq!(fru_read_request(0, 8, 2, 2, 16), [0, 4, 0, 1]);
+        assert_eq!(fru_read_request(0, 16, 32, 2, 16), [0, 8, 0, 8]);
+
+        // Response count is in words when access_unit == 2.
+        assert_eq!(fru_returned_bytes(&[1, 0x01, 0x04], 2), [0x01, 0x04]);
+        assert_eq!(
+            fru_returned_bytes(&[2, 0xAA, 0xBB, 0xCC, 0xDD], 2),
+            [0xAA, 0xBB, 0xCC, 0xDD]
+        );
+        // A truncated trailing odd byte in word mode is not consumed so the
+        // next request offset stays word-aligned.
+        assert_eq!(fru_returned_bytes(&[2, 0xAA, 0xBB, 0xCC], 2), [0xAA, 0xBB]);
     }
 }
