@@ -264,23 +264,27 @@ pub fn parse_image(data: &[u8]) -> Fru {
         return fru;
     }
 
-    let area_offset = |idx: usize| -> Option<usize> {
-        let v = *data.get(idx)? as usize * 8;
-        if v == 0 || v >= data.len() {
-            None
-        } else {
-            Some(v)
+    let area_slice = |idx: usize| -> Option<&[u8]> {
+        let off = *data.get(idx)? as usize * 8;
+        if off == 0 || off.saturating_add(2) > data.len() {
+            return None;
         }
+        let len = data[off + 1] as usize * 8;
+        if len < 8 {
+            return None;
+        }
+        let end = off.saturating_add(len).min(data.len());
+        Some(&data[off..end])
     };
 
-    if let Some(off) = area_offset(2) {
-        fru.chassis = parse_chassis(&data[off..]);
+    if let Some(area) = area_slice(2) {
+        fru.chassis = parse_chassis(area);
     }
-    if let Some(off) = area_offset(3) {
-        fru.board = parse_board(&data[off..]);
+    if let Some(area) = area_slice(3) {
+        fru.board = parse_board(area);
     }
-    if let Some(off) = area_offset(4) {
-        fru.product = parse_product(&data[off..]);
+    if let Some(area) = area_slice(4) {
+        fru.product = parse_product(area);
     }
 
     fru
@@ -502,5 +506,24 @@ mod tests {
         // A truncated trailing odd byte in word mode is not consumed so the
         // next request offset stays word-aligned.
         assert_eq!(fru_returned_bytes(&[2, 0xAA, 0xBB, 0xCC], 2), [0xAA, 0xBB]);
+    }
+
+    #[test]
+    fn bounds_areas_to_declared_length() {
+        let mut image = vec![0u8; 32];
+        // Common header: version 1, chassis at offset 8 (1 * 8), product at offset 16 (2 * 8).
+        image[0] = 0x01;
+        image[2] = 1;
+        image[4] = 2;
+
+        // Chassis area at 8..16 (length = 1 * 8 = 8 bytes), missing 0xC1 terminator:
+        // part_number is "PN" (0xC2, 'P', 'N'), then a bogus type/length byte 0xC8
+        // that claims 8 bytes extending into the product area at 16..24.
+        image[8..16].copy_from_slice(&[0x01, 0x01, 0x17, 0xC2, b'P', b'N', 0xC8, b'X']);
+        image[16..24].copy_from_slice(b"LEAKED!!");
+
+        let fru = parse_image(&image);
+        assert_eq!(fru.chassis.part_number.as_deref(), Some("PN"));
+        assert_eq!(fru.chassis.serial, None);
     }
 }
