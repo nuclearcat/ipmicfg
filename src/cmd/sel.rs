@@ -314,18 +314,6 @@ fn swap_event_data_selectors(value: u8) -> u8 {
 }
 
 fn print_entries(entries: Vec<Entry>, render: &RenderContext<'_>, heading: Option<(u16, bool)>) {
-    if let Some((total, overflow)) = heading {
-        ui::header(&format!("System Event Log ({total} entries)"));
-        if overflow {
-            println!(
-                "  {}",
-                ui::red("! SEL overflow flag set — some events were lost")
-            );
-        }
-    } else {
-        ui::header("New SEL entries");
-    }
-
     let mut entries = entries
         .into_iter()
         .filter(|entry| {
@@ -345,10 +333,25 @@ fn print_entries(entries: Vec<Entry>, render: &RenderContext<'_>, heading: Optio
             entries.drain(..entries.len() - limit);
         }
     }
-    if entries.is_empty() {
-        println!("  {}", ui::dim("no entries matched"));
-        println!();
-        return;
+
+    if let Some((total, overflow)) = heading {
+        ui::header(&format!("System Event Log ({total} entries)"));
+        if overflow {
+            println!(
+                "  {}",
+                ui::red("! SEL overflow flag set — some events were lost")
+            );
+        }
+        if entries.is_empty() {
+            println!("  {}", ui::dim("no entries matched"));
+            println!();
+            return;
+        }
+    } else {
+        if entries.is_empty() {
+            return;
+        }
+        ui::header("New SEL entries");
     }
 
     let mut table = Table::new(
