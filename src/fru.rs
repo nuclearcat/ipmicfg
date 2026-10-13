@@ -59,14 +59,17 @@ impl Fru {
         let c = &self.chassis;
         let b = &self.board;
         let p = &self.product;
-        c.part_number.is_none()
+        c.chassis_type.is_none()
+            && c.part_number.is_none()
             && c.serial.is_none()
+            && b.mfg_date.is_none()
             && b.manufacturer.is_none()
             && b.product_name.is_none()
             && b.serial.is_none()
             && b.part_number.is_none()
             && p.manufacturer.is_none()
             && p.product_name.is_none()
+            && p.version.is_none()
             && p.serial.is_none()
             && p.part_number.is_none()
             && p.asset_tag.is_none()
@@ -525,5 +528,22 @@ mod tests {
         let fru = parse_image(&image);
         assert_eq!(fru.chassis.part_number.as_deref(), Some("PN"));
         assert_eq!(fru.chassis.serial, None);
+    }
+
+    #[test]
+    fn fru_is_empty_checks_all_displayed_fields() {
+        assert!(Fru::default().is_empty());
+
+        let mut chassis_only = Fru::default();
+        chassis_only.chassis.chassis_type = Some("Rack Mount Chassis".to_string());
+        assert!(!chassis_only.is_empty());
+
+        let mut mfg_date_only = Fru::default();
+        mfg_date_only.board.mfg_date = Some("2026-01-01 00:00".to_string());
+        assert!(!mfg_date_only.is_empty());
+
+        let mut version_only = Fru::default();
+        version_only.product.version = Some("1.0".to_string());
+        assert!(!version_only.is_empty());
     }
 }
