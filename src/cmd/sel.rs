@@ -1409,36 +1409,61 @@ pub fn health_summary(conn: &mut Conn, recent_limit: usize) -> Result<HealthSumm
     } else {
         read_entries(conn)?
     };
-    let critical = entries
-        .iter()
-        .filter(|entry| entry_severity(entry) == SelSeverity::Critical)
-        .count();
-    let mut recent_critical = entries
-        .iter()
-        .rev()
-        .filter(|entry| entry_severity(entry) == SelSeverity::Critical)
-        .take(recent_limit)
-        .map(|entry| {
-            format!(
-                "0x{:04X}  {}  {}",
-                entry_id(entry).value(),
-                // Keep the column aligned when one record of several is
-                // untimestamped, rather than shifting the description left.
-                entry_timestamp_text(entry).unwrap_or_else(|| "—".to_string()),
-                display_entry_description(
-                    entry,
-                    raw_event_data.get(&entry_id(entry).value()).copied()
-                )
-            )
-        })
-        .collect::<Vec<_>>();
-    recent_critical.reverse();
+    let manufacturer_id = bmc_manufacturer_id(conn);
+    let decode_fujitsu_oem = manufacturer_id.is_some_and(fujitsu::is_fujitsu_manufacturer);
+    let decoded = decode_oem_entries(conn, &entries, decode_fujitsu_oem);
+    let (critical, recent_critical) = summarize_entries(
+        &entries,
+        &decoded,
+        manufacturer_id,
+        &raw_event_data,
+        recent_limit,
+    );
     Ok(HealthSummary {
         entries: info.entries,
         overflow: info.overflow,
         critical,
         recent_critical,
     })
+}
+
+fn summarize_entries(
+    entries: &[Entry],
+    decoded: &OemDecodedEntries,
+    manufacturer_id: Option<u32>,
+    raw_event_data: &RawEventData,
+    recent_limit: usize,
+) -> (usize, Vec<String>) {
+    let is_critical = |entry: &Entry| {
+        displayed_severity(entry, decoded, manufacturer_id) == SelSeverity::Critical
+    };
+    let critical = entries.iter().filter(|entry| is_critical(entry)).count();
+    let mut recent_critical = entries
+        .iter()
+        .rev()
+        .filter(|entry| is_critical(entry))
+        .take(recent_limit)
+        .map(|entry| {
+            let id = entry_id(entry).value();
+            let desc = match decoded.get(&id) {
+                Some(oem) if oem.css => format!("{} (CSS component)", oem.text),
+                Some(oem) => oem.text.clone(),
+                None => {
+                    entry_row_description(entry, manufacturer_id, raw_event_data.get(&id).copied())
+                }
+            };
+            format!(
+                "0x{:04X}  {}  {}",
+                id,
+                // Keep the column aligned when one record of several is
+                // untimestamped, rather than shifting the description left.
+                entry_timestamp_text(entry).unwrap_or_else(|| "—".to_string()),
+                desc
+            )
+        })
+        .collect::<Vec<_>>();
+    recent_critical.reverse();
+    (critical, recent_critical)
 }
 
 /// Render raw OEM SEL bytes as `hex  |ascii|`.
@@ -2108,5 +2133,31 @@ mod tests {
             ..render
         };
         assert_eq!(collect_display_items(entries, &sensor_render).len(), 1);
+    }
+
+    #[test]
+    fn status_summary_uses_vendor_decoded_severity_and_description() {
+        let entry = system_event(EventDirection::Assert, 0x7F, 6);
+        assert_eq!(entry_severity(&entry), SelSeverity::Unknown);
+
+        let mut decoded = OemDecodedEntries::new();
+        decoded.insert(
+            1,
+            fujitsu::DecodedSelEntry {
+                record_id: 1,
+                record_type: 2,
+                timestamp: 1_700_000_000,
+                severity: fujitsu::Severity::Critical,
+                css: true,
+                text: "DIMM 1A uncorrectable ECC error".to_string(),
+            },
+        );
+        let (critical, recent) =
+            summarize_entries(&[entry], &decoded, Some(0x002880), &RawEventData::new(), 5);
+        assert_eq!(critical, 1);
+        assert_eq!(
+            recent,
+            vec!["0x0001  2023-11-14T22:13:20Z  DIMM 1A uncorrectable ECC error (CSS component)"]
+        );
     }
 }
