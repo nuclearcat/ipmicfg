@@ -313,26 +313,84 @@ fn swap_event_data_selectors(value: u8) -> u8 {
     (value & 0x0F) | ((value & 0xC0) >> 2) | ((value & 0x30) << 2)
 }
 
-fn print_entries(entries: Vec<Entry>, render: &RenderContext<'_>, heading: Option<(u16, bool)>) {
-    let mut entries = entries
-        .into_iter()
-        .filter(|entry| {
-            matches_entry(
-                entry,
-                render.decoded,
-                render.manufacturer_id,
-                render.args,
-                render.names,
-                render.since,
-                render.until,
-            )
-        })
-        .collect::<Vec<_>>();
-    if let Some(limit) = render.args.limit {
-        if entries.len() > limit {
-            entries.drain(..entries.len() - limit);
+#[derive(Debug, PartialEq)]
+enum DisplayItem {
+    Single(Entry),
+    OemText(OemText),
+}
+
+fn collect_display_items(entries: Vec<Entry>, render: &RenderContext<'_>) -> Vec<DisplayItem> {
+    let mut items = Vec::new();
+    if render.args.raw {
+        items.extend(entries.into_iter().map(DisplayItem::Single));
+    } else {
+        let mut i = 0;
+        while i < entries.len() {
+            if let Some(group) = oem_text_group(&entries[i..]) {
+                i += group.count;
+                items.push(DisplayItem::OemText(group));
+            } else {
+                items.push(DisplayItem::Single(entries[i].clone()));
+                i += 1;
+            }
         }
     }
+
+    items.retain(|item| match item {
+        DisplayItem::Single(entry) => matches_entry(
+            entry,
+            render.decoded,
+            render.manufacturer_id,
+            render.args,
+            render.names,
+            render.since,
+            render.until,
+        ),
+        DisplayItem::OemText(group) => {
+            matches_oem_text(group, render.args, render.since, render.until)
+        }
+    });
+
+    if let Some(limit) = render.args.limit {
+        if items.len() > limit {
+            items.drain(..items.len() - limit);
+        }
+    }
+    items
+}
+
+fn matches_oem_text(
+    group: &OemText,
+    args: &SelArgs,
+    since: Option<i64>,
+    until: Option<i64>,
+) -> bool {
+    if since.is_some() || until.is_some() {
+        return false;
+    }
+    if let Some(pattern) = &args.sensor {
+        let haystack = format!("{} {}", oem_text_label(group), group.text);
+        if !haystack
+            .to_ascii_lowercase()
+            .contains(&pattern.to_ascii_lowercase())
+        {
+            return false;
+        }
+    }
+    let severity = severity_from_description(&group.text).unwrap_or(SelSeverity::Unknown);
+    args.severity.is_none_or(|wanted| severity == wanted)
+}
+
+fn oem_text_label(group: &OemText) -> String {
+    if group.count > 1 {
+        format!("OEM 0x{:02X} ×{}", group.ty, group.count)
+    } else {
+        format!("OEM 0x{:02X}", group.ty)
+    }
+}
+
+fn print_entries(entries: Vec<Entry>, render: &RenderContext<'_>, heading: Option<(u16, bool)>) {
+    let items = collect_display_items(entries, render);
 
     if let Some((total, overflow)) = heading {
         ui::header(&format!("System Event Log ({total} entries)"));
@@ -342,13 +400,13 @@ fn print_entries(entries: Vec<Entry>, render: &RenderContext<'_>, heading: Optio
                 ui::red("! SEL overflow flag set — some events were lost")
             );
         }
-        if entries.is_empty() {
+        if items.is_empty() {
             println!("  {}", ui::dim("no entries matched"));
             println!();
             return;
         }
     } else {
-        if entries.is_empty() {
+        if items.is_empty() {
             return;
         }
         ui::header("New SEL entries");
@@ -365,17 +423,10 @@ fn print_entries(entries: Vec<Entry>, render: &RenderContext<'_>, heading: Optio
         ],
     );
 
-    let mut i = 0;
-    while i < entries.len() {
-        // Collapse a run of multi-part OEM text records into one row, unless
-        // the user asked for the raw per-record hex dump.
-        if !render.args.raw {
-            if let Some(group) = oem_text_group(&entries[i..]) {
-                let label = if group.count > 1 {
-                    format!("OEM 0x{:02X} ×{}", group.ty, group.count)
-                } else {
-                    format!("OEM 0x{:02X}", group.ty)
-                };
+    for item in &items {
+        match item {
+            DisplayItem::OemText(group) => {
+                let label = oem_text_label(group);
                 let text = format!("\"{}\"", group.text);
                 let inferred =
                     severity_from_description(&group.text).unwrap_or(SelSeverity::Unknown);
@@ -387,12 +438,9 @@ fn print_entries(entries: Vec<Entry>, render: &RenderContext<'_>, heading: Optio
                     Cell::new(label),
                     Cell::colored(text.clone(), ui::cyan(&text)),
                 ]);
-                i += group.count;
-                continue;
             }
+            DisplayItem::Single(entry) => push_entry(&mut table, entry, render),
         }
-        push_entry(&mut table, &entries[i], render);
-        i += 1;
     }
 
     table.print();
@@ -880,6 +928,7 @@ fn severity_label(severity: SelSeverity) -> (&'static str, String) {
 }
 
 /// A run of consecutive non-timestamped OEM records reassembled into text.
+#[derive(Debug, PartialEq)]
 struct OemText {
     first_id: RecordId,
     ty: u8,
@@ -1992,5 +2041,72 @@ mod tests {
         assert_eq!(parse_time("1700000000"), Ok(1_700_000_000));
         assert_eq!(parse_time("2023-11-14T22:13:20Z"), Ok(1_700_000_000));
         assert!(parse_time("last Tuesday").is_err());
+    }
+
+    #[test]
+    fn groups_multipart_oem_text_before_filtering_and_limiting() {
+        let entries = vec![
+            system_event(EventDirection::Assert, 0x01, 2),
+            oem(0x00FE, *b"\x20\x00Kernel pani"),
+            oem(0x00FF, *b"\x20\x01c: fatal so"),
+            oem(0x0100, *b"\x20\x02ftlockup\x00\x00\x00"),
+        ];
+        let raw_event_data = RawEventData::new();
+        let decoded = OemDecodedEntries::new();
+        let names = SensorNames::default();
+        let base_args = || SelArgs {
+            action: None,
+            raw: false,
+            no_oem_decode: false,
+            since: None,
+            until: None,
+            sensor: None,
+            severity: None,
+            limit: None,
+            follow: false,
+        };
+
+        // `--severity critical` must retain the grouped kernel panic message,
+        // and `--limit 1` must keep the full 3-chunk group as one logical row.
+        let mut args = base_args();
+        args.severity = Some(SelSeverity::Critical);
+        args.limit = Some(1);
+        let render = RenderContext {
+            raw_event_data: &raw_event_data,
+            decoded: &decoded,
+            manufacturer_id: None,
+            args: &args,
+            names: &names,
+            since: None,
+            until: None,
+        };
+        let items = collect_display_items(entries.clone(), &render);
+        assert_eq!(items.len(), 1);
+        assert!(matches!(
+            &items[0],
+            DisplayItem::OemText(OemText {
+                count: 3,
+                text,
+                ..
+            }) if text == "Kernel panic: fatal softlockup"
+        ));
+
+        // `--severity unknown` must not match a group whose text is critical.
+        let mut unknown_args = base_args();
+        unknown_args.severity = Some(SelSeverity::Unknown);
+        let unknown_render = RenderContext {
+            args: &unknown_args,
+            ..render
+        };
+        assert!(collect_display_items(entries.clone(), &unknown_render).is_empty());
+
+        // `--sensor` matches against the reassembled text as well as the OEM label.
+        let mut sensor_args = base_args();
+        sensor_args.sensor = Some("softlockup".to_string());
+        let sensor_render = RenderContext {
+            args: &sensor_args,
+            ..render
+        };
+        assert_eq!(collect_display_items(entries, &sensor_render).len(), 1);
     }
 }
