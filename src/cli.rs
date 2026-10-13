@@ -54,7 +54,7 @@ impl ConnOpts {
         match &self.host {
             None => Ok(Target::Device(self.device.clone())),
             Some(spec) => {
-                let (creds, address) = spec.split_once('@').ok_or_else(|| {
+                let (creds, address) = spec.rsplit_once('@').ok_or_else(|| {
                     "invalid --host: expected `user:password@host[:port]`".to_string()
                 })?;
                 let (username, password) = creds.split_once(':').ok_or_else(|| {
@@ -62,6 +62,9 @@ impl ConnOpts {
                 })?;
                 if address.is_empty() {
                     return Err("invalid --host: empty address".to_string());
+                }
+                if address.starts_with('[') && !address.contains(']') {
+                    return Err("invalid --host: unclosed '[' in IPv6 address".to_string());
                 }
                 Ok(Target::Lan {
                     address: with_default_port(address),
@@ -79,7 +82,7 @@ const DEFAULT_RMCP_PORT: u16 = 623;
 /// Append `:623` to an address that does not already carry a port.
 ///
 /// Handles bare IPv4/hostnames (`10.0.0.5`), already-ported addresses
-/// (`10.0.0.5:623`), and bracketed IPv6 (`[::1]` / `[::1]:623`).
+/// (`10.0.0.5:623`), and bracketed or bare IPv6 (`[::1]`, `[::1]:623`, `::1`).
 fn with_default_port(address: &str) -> String {
     if address.starts_with('[') {
         // Bracketed IPv6: a port is present only if `]:` appears.
@@ -91,8 +94,11 @@ fn with_default_port(address: &str) -> String {
     } else if address.matches(':').count() == 1 {
         // Exactly one colon => host:port already.
         address.to_string()
+    } else if address.contains(':') {
+        // Unbracketed IPv6 literal (`::1`, `2001:db8::1`).
+        format!("[{address}]:{DEFAULT_RMCP_PORT}")
     } else {
-        // No colon (IPv4/hostname) or many colons (unbracketed IPv6 literal).
+        // Bare IPv4 or hostname.
         format!("{address}:{DEFAULT_RMCP_PORT}")
     }
 }
@@ -752,5 +758,43 @@ mod tests {
         ])
         .expect("valid user arguments");
         assert!(matches!(user.command, Command::User(_)));
+    }
+
+    #[test]
+    fn parses_host_targets_with_at_in_password_and_ipv6_literals() {
+        let parse_host = |spec: &str| {
+            ConnOpts {
+                host: Some(spec.to_string()),
+                device: "/dev/ipmi0".to_string(),
+                timeout_ms: 2000,
+            }
+            .target()
+        };
+
+        assert!(matches!(
+            parse_host("admin:p@ss@word:1@10.0.0.5").expect("valid host with @ in password"),
+            Target::Lan {
+                ref address,
+                ref username,
+                ref password,
+            } if address == "10.0.0.5:623" && username == "admin" && password == "p@ss@word:1"
+        ));
+
+        assert!(matches!(
+            parse_host("admin:secret@::1").expect("valid bare IPv6 host"),
+            Target::Lan { ref address, .. } if address == "[::1]:623"
+        ));
+
+        assert!(matches!(
+            parse_host("admin:secret@[2001:db8::1]").expect("valid bracketed IPv6 host"),
+            Target::Lan { ref address, .. } if address == "[2001:db8::1]:623"
+        ));
+
+        assert!(matches!(
+            parse_host("admin:secret@[2001:db8::1]:6230").expect("valid bracketed IPv6 host with port"),
+            Target::Lan { ref address, .. } if address == "[2001:db8::1]:6230"
+        ));
+
+        assert!(parse_host("admin:secret@[2001:db8::1").is_err());
     }
 }
