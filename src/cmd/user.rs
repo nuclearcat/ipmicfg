@@ -190,13 +190,37 @@ fn enable(conn: &mut Conn, user_id: u8, enabled: bool, yes: bool) -> Result<(), 
         println!("Aborted.");
         return Ok(());
     }
-    let operation = if enabled { 0x01 } else { 0x00 };
-    let response = conn
-        .send_raw(NetFn::App, CMD_SET_USER_PASSWORD, vec![user_id, operation])
-        .map_err(|e| format!("Set User Password ({verb}) failed: {e}"))?;
-    check(response.cc(), "Set User Password")?;
+    set_user_enabled(conn, user_id, enabled, verb)?;
     println!("{} user {user_id} {verb}d", ui::green("OK:"));
     Ok(())
+}
+
+/// Send Set User Password to enable or disable a user, falling back to the full
+/// 18-byte frame when the BMC rejects the 2-byte header-only request with `0xC7`.
+fn set_user_enabled(conn: &mut Conn, user_id: u8, enabled: bool, verb: &str) -> Result<(), String> {
+    const CC_REQUEST_DATA_LENGTH_INVALID: u8 = 0xC7;
+
+    let (short, full) = enable_password_requests(user_id, enabled);
+    let response = conn
+        .send_raw(NetFn::App, CMD_SET_USER_PASSWORD, short.to_vec())
+        .map_err(|e| format!("Set User Password ({verb}) failed: {e}"))?;
+    if response.cc() != CC_REQUEST_DATA_LENGTH_INVALID {
+        return check(response.cc(), "Set User Password");
+    }
+
+    let response = conn
+        .send_raw(NetFn::App, CMD_SET_USER_PASSWORD, full.to_vec())
+        .map_err(|e| format!("Set User Password ({verb}) failed: {e}"))?;
+    check(response.cc(), "Set User Password")
+}
+
+fn enable_password_requests(user_id: u8, enabled: bool) -> ([u8; 2], [u8; 18]) {
+    let operation = if enabled { 0x01 } else { 0x00 };
+    let uid = user_id & 0x3F;
+    let mut full = [0u8; 18];
+    full[0] = uid;
+    full[1] = operation;
+    ([uid, operation], full)
 }
 
 fn privilege(
@@ -479,5 +503,18 @@ mod tests {
         assert!(access.link_auth);
         assert!(access.ipmi_messaging);
         assert_eq!(access.privilege, 4);
+    }
+
+    #[test]
+    fn builds_short_and_full_enable_password_requests() {
+        let (short_enable, full_enable) = enable_password_requests(3, true);
+        assert_eq!(short_enable, [3, 0x01]);
+        assert_eq!(&full_enable[..2], &[3, 0x01]);
+        assert!(full_enable[2..].iter().all(|byte| *byte == 0));
+
+        let (short_disable, full_disable) = enable_password_requests(0x82, false);
+        assert_eq!(short_disable, [2, 0x00]);
+        assert_eq!(&full_disable[..2], &[2, 0x00]);
+        assert!(full_disable[2..].iter().all(|byte| *byte == 0));
     }
 }
