@@ -49,6 +49,11 @@ pub(crate) fn run(conn: &mut Conn, target: &Target, args: &FujitsuArgs) -> Resul
             ) || (watts(s.sensor_units)
                 && s.sensor_id.to_string().to_ascii_lowercase().contains("fan"))
         }),
+        FujitsuArgs::Bios {
+            get: Some(query),
+            sockets,
+            ..
+        } => bios::inspect(conn, target, *sockets, *query),
         FujitsuArgs::Bios { sockets, .. } => bios::show(conn, target, &device, *sockets),
     }
 }

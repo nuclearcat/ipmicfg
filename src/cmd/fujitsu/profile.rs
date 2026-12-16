@@ -99,10 +99,7 @@ pub(crate) fn run(
         } => (Selection::Bios(*profile, *configure_policy), options),
         FujitsuArgs::Thermal { .. } => return None,
     };
-    if opts.irmc.is_none()
-        && opts.from.is_none()
-        && matches!(selection, Selection::Bios(None, _) | Selection::Power(None))
-    {
+    if opts.irmc.is_none() && opts.from.is_none() && !selection.change_requested() {
         return None;
     }
     if conn.host.is_some() || conn.device.is_some() {

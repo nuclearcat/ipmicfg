@@ -12,7 +12,7 @@ macro_rules! fujitsu_guide {
             $examples,
             "
 
-Profile source (choose one)
+Profile source (optional for reads, required for changes)
   --from FILE                     Offline export (- for stdin). Preview only.
   --irmc HOST[:PORT] --user NAME  Read the stored eLCM snapshot over HTTPS.
   Use the password prompt or --password-stdin. Add a CA with --ca-cert FILE.
@@ -24,12 +24,12 @@ IPMI only  -d, --device PATH (default /dev/ipmi0) or -H, --host USER:PASS@HOST"
 
 pub(super) const FUJITSU_BIOS: &str = fujitsu_guide!(
     "Examples
-  ipmicfg fujitsu bios         # IPMI, --sockets N (1-8, default 2)
-  ipmicfg fujitsu bios list    # offline names and values
+  ipmicfg fujitsu bios            # IPMI, --sockets N (1-8, default 2)
+  ipmicfg fujitsu bios --get all  # POST and runtime, or --get turbo
+  ipmicfg fujitsu bios list       # offline names and values
   ipmicfg fujitsu bios --from SystemConfig.json --set turbo=off --dry-run
-  ipmicfg fujitsu bios --irmc bmc.example.org --user ops --get all
 
-BIOS settings (read one with --get NAME)
+BIOS settings (add --from or --irmc to read stored values with --get NAME)
   --set NAME=VALUE    Stage one setting from bios list.
   --profile MODE      performance, balanced-performance,
                       balanced-energy, energy-efficient
@@ -154,6 +154,7 @@ Energy profiles ipmicfg can stage with --profile MODE via iRMC eLCM
 
 const FUJITSU_NOTES: &str =
     "* Requires Custom power technology. A snapshot can differ from live BIOS.
+  Use --get all for POST and runtime readings. Add --from or --irmc for eLCM.
   Only fields present in a fresh eLCM snapshot can be changed.
   Preview with ipmicfg fujitsu bios --from bios.json --set turbo=off --dry-run
   Use --irmc HOST --user NAME to stage. Reboot manually to apply.

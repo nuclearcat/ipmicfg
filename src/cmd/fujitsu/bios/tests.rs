@@ -2,7 +2,7 @@ use super::*;
 use crate::cmd::firmware_version;
 use ipmi_rs::connection::Message;
 
-const CPU: [u8; 35] = [
+pub(super) const CPU: [u8; 35] = [
     0x80, 0x28, 0, 0xf2, 6, 0, 0, 0x28, 0x0a, 0x80, 0x25, 0, 0, 100, 0xff, 0xff, 0x20, 1, 3, 0,
     0x38, 4, 0, 3, 0, 12, 0, 120, 12, 12, 2, 2, 0, 0, 1,
 ];
@@ -10,7 +10,7 @@ const BANK: [u8; 19] = [
     0x80, 0x28, 0, 1, 10, 0, 9, 62, 0, b'F', 3, 0x76, 0x20, 0x16, 4, 1, 0x16, 8, 8,
 ];
 
-fn reply(cmd: u8, cc: u8, data: &[u8]) -> Response {
+pub(super) fn reply(cmd: u8, cc: u8, data: &[u8]) -> Response {
     let message = Message::new_response(NETFN_OEM_GROUP.into(), cmd, [&[cc], data].concat());
     Response::new(message, 0).unwrap()
 }

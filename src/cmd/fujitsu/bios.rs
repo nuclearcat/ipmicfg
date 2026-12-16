@@ -1,9 +1,12 @@
 //! iRMC S4 "Concepts and Interfaces", section 2.3. CPU data is saved by
 //! BIOS during POST. Frequencies and TDP are specifications, not live usage.
+mod settings;
+
 use ipmi_rs::app::DeviceId;
 use ipmi_rs::connection::Response;
 
 use super::{CMD_IRMC, FUJITSU_IANA_LE, NETFN_OEM_GROUP};
+use crate::cli::bios::Query;
 use crate::conn::{Conn, Target};
 use crate::ui;
 
@@ -23,12 +26,25 @@ impl Read {
         (command, [a, b, c, selector, index])
     }
 
-    fn decode(self, reply: &Response) -> Result<String, String> {
+    fn send(self, conn: &mut Conn) -> Result<Response, String> {
+        let (cmd, data) = self.request();
+        // A late reply cannot be matched to a subsequent request. Stop on
+        // transport errors, but allow another socket after a BMC error.
+        conn.send_raw(NETFN_OEM_GROUP.into(), cmd, data.to_vec())
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+                    "timed out. Try a larger --timeout-ms value.".into()
+                }
+                _ => e.to_string(),
+            })
+    }
+
+    fn payload(self, reply: &Response) -> Result<Option<&[u8]>, String> {
         if reply.netfn_raw() != NETFN_OEM_GROUP + 1 || reply.cmd() != self.request().0 {
             return Err("unexpected iRMC response command".into());
         }
         if matches!(self, Self::Cpu(_)) && reply.cc() == 1 {
-            return Ok("unpopulated".into());
+            return Ok(None);
         }
         if reply.cc() != 0 {
             return Err(format!("completion code 0x{:02X}", reply.cc()));
@@ -37,6 +53,17 @@ impl Read {
             .data()
             .strip_prefix(&FUJITSU_IANA_LE)
             .ok_or("invalid Fujitsu enterprise ID")?;
+        // F1 15 bytes 5..19 are required. The extension through byte 36 is optional.
+        if matches!(self, Self::Cpu(_)) && data.len() < 15 {
+            return Err("short iRMC CPU response".into());
+        }
+        Ok(Some(data))
+    }
+
+    fn decode(self, reply: &Response) -> Result<String, String> {
+        let Some(data) = self.payload(reply)? else {
+            return Ok("unpopulated".into());
+        };
         match self {
             Self::Cpu(_) => cpu(data),
             Self::Firmware(_) => firmware(data),
@@ -45,10 +72,6 @@ impl Read {
 }
 
 fn cpu(data: &[u8]) -> Result<String, String> {
-    // Response bytes 5..19 are required, extension through byte 36 is optional.
-    if data.len() < 15 {
-        return Err("short iRMC CPU response".into());
-    }
     let mut fields = Vec::new();
     let speed = u16::from_le_bytes([data[4], data[5]]);
     if !matches!(speed, 0 | u16::MAX) {
@@ -77,6 +100,15 @@ fn cpu(data: &[u8]) -> Result<String, String> {
         return Err("CPU information unavailable".into());
     }
     Ok(fields.join(", "))
+}
+
+pub(super) fn inspect(
+    conn: &mut Conn,
+    target: &Target,
+    sockets: u8,
+    query: Query,
+) -> Result<(), String> {
+    settings::inspect(target, sockets, query, |op| op.send(conn))
 }
 
 pub(in crate::cmd) fn revision([major, minor, _, suffix]: [u8; 4]) -> Option<String> {
@@ -123,17 +155,7 @@ pub(super) fn show(
     }
     let mut ok = false;
     let mut query = |name: String, op: Read| -> Result<(), String> {
-        let (cmd, data) = op.request();
-        // A late reply can no longer be matched to a subsequent request on
-        // this device. Continue after a BMC error, stop on transport errors.
-        let reply = conn
-            .send_raw(NETFN_OEM_GROUP.into(), cmd, data.to_vec())
-            .map_err(|e| match e.kind() {
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
-                    format!("{name} timed out. Try a larger --timeout-ms value.")
-                }
-                _ => format!("reading {name}: {e}"),
-            })?;
+        let reply = op.send(conn).map_err(|e| format!("reading {name}: {e}"))?;
         match op.decode(&reply) {
             Ok(value) => {
                 ok = true;
@@ -157,6 +179,7 @@ pub(super) fn show(
         "Use --from FILE or --irmc HOST --user NAME for eLCM.",
         WIDTH,
     );
+    ui::kv("BIOS readings", "ipmicfg fujitsu bios --get all", WIDTH);
     ui::kv("BIOS settings", "ipmicfg fujitsu bios list", WIDTH);
     ui::kv("Examples", "ipmicfg fujitsu bios help", WIDTH);
     println!();

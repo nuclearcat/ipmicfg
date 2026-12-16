@@ -249,7 +249,7 @@ pub enum FujitsuArgs {
         #[arg(long)]
         thresholds: bool,
     },
-    /// Show firmware and CPUs or stage BIOS settings through iRMC.
+    /// Show firmware, read BIOS settings or stage changes through iRMC.
     #[command(help_template = help::GUIDE, after_help = help::FUJITSU_BIOS)]
     Bios {
         #[arg(value_enum, value_name = "list", conflicts_with_all = [
@@ -257,9 +257,9 @@ pub enum FujitsuArgs {
             "password_stdin", "ca_cert", "dry_run", "yes", "get", "set"
         ])]
         action: Option<BiosAction>,
-        /// Inspect one BIOS setting or all recognized fields in a snapshot.
+        /// Inspect one setting or all observed values. A profile source selects stored values.
         #[arg(long, value_name = "NAME", value_parser = |s: &str| bios::FUJITSU.query(s),
-            requires = "profile_source", conflicts_with_all = ["profile", "set", "configure_policy", "dry_run", "yes"])]
+            conflicts_with_all = ["profile", "set", "configure_policy", "dry_run", "yes"])]
         get: Option<bios::Query>,
         /// Stage one documented setting from a fresh eLCM snapshot.
         #[arg(long, value_name = "NAME=VALUE", value_parser = |s: &str| bios::FUJITSU.edit(s),

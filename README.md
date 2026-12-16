@@ -98,8 +98,8 @@ ipmicfg dell bios list
 ```
 
 Each list shows the profiles, individual setting names and allowed values
-known to ipmicfg. Use `--get all` for fields present on a Dell host or in a
-Fujitsu snapshot. `--get NAME` also shows the firmware key and accepted values.
+known to ipmicfg. Use `--get all` to read settings on either host.
+`--get NAME` also shows the firmware key and accepted values.
 Availability depends on the CPU, memory, firmware and selected profile.
 An asterisk marks settings that require Custom mode.
 
@@ -108,10 +108,10 @@ An asterisk marks settings that require Custom mode.
 | Dell PowerEdge R730xd | System profile through local iDRAC8 | [Processor settings](https://dl.dell.com/topicspdf/poweredge-r730xd_owners-manual_en-us.pdf#page=52) and [system profile settings](https://dl.dell.com/topicspdf/poweredge-r730xd_owners-manual_en-us.pdf#page=61) |
 | Fujitsu PRIMERGY RX2540 M1 | Energy Performance through iRMC S4 eLCM | [D3289 BIOS Setup Utility, pp. 22–31](https://device.report/m/ac5f7a5d4226bc0f54558cbbf15ee6b271d921ea664d828b100cc1143de2b424) |
 
-To see reported values, use `ipmicfg dell bios` on the Dell host. On Fujitsu,
-`ipmicfg fujitsu bios` reads firmware and CPU data over IPMI. Use
-`ipmicfg fujitsu bios --from SystemConfig.json` or `--irmc HOST --user NAME`
-to read the energy policy from a stored snapshot, which can be stale.
+`ipmicfg dell bios` shows the system profile. `ipmicfg fujitsu bios`
+reads firmware and CPU data over IPMI. On Fujitsu, `--get all` reports
+observations from POST and the running host. Add `--from SystemConfig.json`
+or `--irmc HOST --user NAME` to inspect stored eLCM values instead.
 
 ### Changing one BIOS setting
 
@@ -127,6 +127,10 @@ ipmicfg dell bios --get all
 ipmicfg dell bios --get hyper-threading
 ipmicfg dell bios --set hyper-threading=on --dry-run
 ipmicfg dell bios --set turbo=off --queue --dry-run
+
+# Fujitsu, on the managed host
+ipmicfg fujitsu bios --get all
+ipmicfg fujitsu bios --get turbo
 
 # Fujitsu, offline with the synthetic snapshot in this repository
 ipmicfg fujitsu bios --from tests/fixtures/fujitsu-system-config.json --get all
@@ -183,6 +187,7 @@ ipmicfg cooling pcie-response disable --dry-run
 ipmicfg fujitsu power
 ipmicfg fujitsu thermal --thresholds
 ipmicfg fujitsu bios
+ipmicfg fujitsu bios --get all
 
 # System Event Log
 ipmicfg sel                        # list
@@ -374,6 +379,7 @@ PRIMERGY RX2540 M1 with iRMC S4 firmware 9.62F.
 | `ipmicfg fujitsu power` | DCMI current draw, history and limit, plus individual watt readings and PSU redundancy |
 | `ipmicfg fujitsu thermal --thresholds` | Temperatures, fans, fan power and available thresholds. Omit `--thresholds` for shorter output. |
 | `ipmicfg fujitsu bios` | Running iRMC revision, both firmware banks and per-socket specifications from POST. The primary local device also shows the model and BIOS version from Linux DMI. |
+| `ipmicfg fujitsu bios --get all` | POST and runtime readings with their sources. Use `--get NAME` for one setting. No eLCM login is required. |
 
 The controller measures system, total, component, and PSU power at
 different points and times. Do not add these rows together. CPU TDP is
@@ -384,6 +390,31 @@ describes the CPU (F1 15) and firmware bank (F5 12) requests.
 `--sockets N` queries the first 1 to 8 sockets, defaulting to two.
 Firmware bank reads can take several seconds. Use `--timeout-ms` to
 override the 10-second per-request BIOS default.
+
+### Reading Fujitsu BIOS settings on the host
+
+`--get all` skips the firmware banks and labels each reading by source.
+Identical POST readings share a row. Different values appear per socket.
+
+- **iRMC POST** reports active cores, threads per core and QPI link speed.
+  A count of 12 out of 12 or a speed of 9.6 GT/s does not tell you whether
+  the BIOS selector was set to `All`, `Auto` or a specific value.
+  Remote IPMI and secondary devices only use these POST readings.
+- **CPU registers** show VT-x, prefetchers, Turbo, SpeedStep, C1E and the
+  package C-state limit on [Intel Xeon E5 v3 and v4](https://cdrdv2-public.intel.com/874253/335592-090-sdm-vol-4.pdf).
+  The primary local device uses existing `/dev/cpu/N/msr` devices read-only.
+  The command never loads a driver. Different values across online CPUs
+  appear as `mixed`. A missing reading leaves the setting unavailable.
+- **Linux** reports the NUMA node count and the
+  [intel_pstate Turbo policy](https://docs.kernel.org/admin-guide/pm/intel_pstate.html).
+  **ACPI DMAR** means the firmware [advertises VT-d](https://docs.kernel.org/6.15/arch/x86/iommu.html).
+  The operating system may still have remapping disabled.
+
+The running system can differ from the saved settings. For a setting
+listed as unavailable, read a fresh snapshot with
+`ipmicfg fujitsu bios --get all --from SystemConfig.json` or
+`ipmicfg fujitsu bios --get all --irmc HOST --user NAME`.
+All changes still require an eLCM source.
 
 ### Inspecting a saved configuration
 

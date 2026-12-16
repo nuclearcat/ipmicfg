@@ -43,6 +43,7 @@ fn vendor_help_is_consistent_and_includes_safe_examples() {
     assert!(dell.contains("ALL pending BIOS changes"));
     let fujitsu = offline_output(&["irmc", "bios", "help"]);
     assert!(fujitsu.contains("--irmc") && fujitsu.contains("eLCM"));
+    assert!(fujitsu.contains("ipmicfg fujitsu bios --get all"));
 }
 
 #[test]
@@ -408,7 +409,18 @@ fn bios_set_and_get_reject_ambiguous_requests_before_any_io() {
     }
     for args in [
         &["fujitsu", "bios", "--set", "turbo=on"][..],
-        &["fujitsu", "bios", "--get", "all"],
+        &["fujitsu", "bios", "--get", "all", "--configure-policy"],
+        &["fujitsu", "bios", "--get", "all", "--yes"],
+        &[
+            "fujitsu",
+            "bios",
+            "--get",
+            "all",
+            "--profile",
+            "performance",
+        ],
+        &["fujitsu", "bios", "--get", "all", "--set", "turbo=off"],
+        &["fujitsu", "bios", "--get", "unknown"],
         &[
             "fujitsu",
             "bios",
@@ -423,5 +435,30 @@ fn bios_set_and_get_reject_ambiguous_requests_before_any_io() {
         &["fujitsu", "power", "--set", "turbo=off"],
     ] {
         assert_eq!(run(args, &[]).status.code(), Some(2), "{args:?}");
+    }
+}
+
+#[test]
+fn bare_fujitsu_get_uses_the_selected_ipmi_device_and_never_asks_for_a_profile() {
+    for args in [
+        &["fujitsu", "bios", "--get", "all"][..],
+        &[
+            "irmc",
+            "bios",
+            "--sockets",
+            "1",
+            "--get",
+            "ActiveProcessorCores",
+        ],
+        &["fujitsu", "bios", "--get", "turbo"],
+    ] {
+        let mut query = Vec::from(args);
+        query.extend(["--device", "/no-such-device/ipmi-test"]);
+        let out = run(&query, &[]);
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?} {err}");
+        assert!(err.contains("/no-such-device/ipmi-test"), "{err}");
+        assert!(!err.contains("--irmc") && !err.contains("password"));
+        assert!(out.stdout.is_empty());
     }
 }
