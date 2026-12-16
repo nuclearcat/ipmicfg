@@ -4,7 +4,7 @@
 //! library. Provides three pillars of day-to-day BMC work:
 //!
 //! * **Initial configuration** — `lan`, `boot`, `user`, `power`, `identify`, `bmc`
-//! * **Monitoring** — `status`, `sensors`, `cooling`, `sel`
+//! * **Monitoring** — `status`, `sensors`, `cooling`, `dell`, `power monitor`, `sel`
 //! * **Inventory** — `inventory` (FRU + device discovery)
 
 mod cli;
@@ -45,6 +45,16 @@ fn restore_default_sigpipe() {
 
 fn run(cli: &Cli) -> Result<(), String> {
     let target = cli.conn.target()?;
+    if let Command::Dell(args) = &cli.command {
+        if !target.is_primary_local() {
+            return Err("Dell settings require the primary local IPMI device. \
+                 Omit --host and any secondary --device when using this command."
+                .into());
+        }
+        if let Some(path) = args.saved_report() {
+            return cmd::dell::import(args, path);
+        }
+    }
     let mut conn = Conn::connect(&target, cli.conn.timeout())
         .map_err(|e| format!("failed to connect: {e}"))?;
 
@@ -52,6 +62,7 @@ fn run(cli: &Cli) -> Result<(), String> {
         Command::Status => cmd::status::run(&mut conn),
         Command::Sensors(args) => cmd::sensors::run(&mut conn, args),
         Command::Cooling(args) => cmd::cooling::run(&mut conn, &target, args),
+        Command::Dell(args) => cmd::dell::run(&mut conn, &cli.conn.device, args),
         Command::Sel(args) => cmd::sel::run(&mut conn, args),
         Command::Inventory(args) => cmd::inventory::run(&mut conn, args),
         Command::Lan(args) => cmd::lan::run(&mut conn, args),

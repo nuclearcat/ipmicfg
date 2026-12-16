@@ -36,6 +36,13 @@ pub enum Target {
     },
 }
 
+impl Target {
+    /// Only the primary local device can be paired with host-side Dell data.
+    pub fn is_primary_local(&self) -> bool {
+        matches!(self, Self::Device(path) if path == "/dev/ipmi0" || path == "/dev/ipmi/0")
+    }
+}
+
 /// An open IPMI connection, generic over the underlying transport.
 pub enum Conn {
     File(Ipmi<File>),

@@ -114,6 +114,10 @@ pub enum Command {
     /// Check Dell PCIe cooling and optionally manage its third-party card response.
     Cooling(CoolingArgs),
 
+    /// Inspect Dell iDRAC8 settings or manage local thermal and BIOS profiles.
+    #[command(subcommand)]
+    Dell(DellArgs),
+
     /// Inspect or clear the System Event Log (SEL).
     Sel(SelArgs),
 
@@ -144,6 +148,80 @@ pub enum Command {
 
     /// Send an arbitrary IPMI request for protocol diagnostics.
     Raw(RawArgs),
+}
+
+#[derive(Subcommand)]
+pub enum DellArgs {
+    /// System.ThermalSettings — thermal profile, fan offsets and limits.
+    #[command(aliases = ["System.ThermalSettings", "system.thermalsettings"])]
+    Thermal {
+        /// Set the thermal profile. Restart separately to activate the change.
+        #[arg(long, value_enum, ignore_case = true, conflicts_with = "from")]
+        profile: Option<ThermalProfile>,
+        #[command(flatten)]
+        options: ProfileOptions,
+    },
+    /// System.Power — metering, power limits, PSU redundancy and hot spare.
+    #[command(aliases = ["System.Power", "system.power"])]
+    Power(DellInput),
+    /// BIOS.SysProfileSettings — system profile, processor and memory policy.
+    #[command(aliases = ["BIOS.SysProfileSettings", "bios.sysprofilesettings"])]
+    Bios {
+        /// Stage a BIOS system profile. Requires a BIOS job and a later reboot.
+        #[arg(long, value_enum, ignore_case = true, conflicts_with = "from")]
+        profile: Option<BiosProfile>,
+        /// Queue all pending BIOS changes for the next manual reboot.
+        #[arg(long, requires = "profile")]
+        queue: bool,
+        #[command(flatten)]
+        options: ProfileOptions,
+    },
+}
+
+#[derive(Args)]
+pub struct DellInput {
+    /// Read saved RACADM get output instead of contacting the BMC (use - for stdin).
+    #[arg(long, value_name = "FILE")]
+    pub from: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub struct ProfileOptions {
+    #[command(flatten)]
+    pub input: DellInput,
+    /// Show the planned change without writing or scheduling anything.
+    #[arg(long, requires = "profile", conflicts_with = "yes")]
+    pub dry_run: bool,
+    /// Skip confirmation for this profile change.
+    #[arg(long, requires = "profile")]
+    pub yes: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ThermalProfile {
+    Default,
+    #[value(alias = "maximum-performance")]
+    Performance,
+    #[value(alias = "min-power")]
+    MinimumPower,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum BiosProfile {
+    /// Maximum performance (PerfOptimized).
+    #[value(alias = "PerfOptimized")]
+    Performance,
+    /// Performance per watt, controlled by Dell (PerfPerWattOptimizedDapc).
+    #[value(alias = "PerfPerWattOptimizedDapc")]
+    Dapc,
+    /// Performance per watt, controlled by the OS (PerfPerWattOptimizedOs).
+    #[value(alias = "PerfPerWattOptimizedOs")]
+    Os,
+    /// Dense configuration, where supported (DenseCfgOptimized).
+    #[value(alias = "DenseCfgOptimized")]
+    Dense,
+    /// Custom profile, without changing individual options here.
+    Custom,
 }
 
 #[derive(Args)]
@@ -719,6 +797,48 @@ mod tests {
         assert!(parse(&["consumption", "--watch", "0"]).is_err());
         assert!(parse(&["off", "--dcmi"]).is_err());
         assert!(parse(&["history", "--watch", "1"]).is_err());
+    }
+
+    #[test]
+    fn dell_profile_options_require_an_explicit_compatible_profile() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(["ipmicfg", "dell"].into_iter().chain(args.iter().copied()))
+        };
+        for invalid in [
+            &["bios", "--queue"][..],
+            &["bios", "--yes"],
+            &["thermal", "--dry-run"],
+            &["thermal", "--profile", "performance", "--queue"],
+            &["thermal", "--profile", "dapc"],
+            &["bios", "--profile", "minimum-power"],
+            &["bios", "--profile", "custom", "--dry-run", "--yes"],
+            &["bios", "--profile", "os", "--from", "-"],
+            &["thermal", "--from", "-", "--profile", "default"],
+            &["power", "--profile", "performance"],
+            &["bios", "--profile", "Custom extra"],
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid:?}");
+        }
+        let cli = parse(&[
+            "BIOS.SysProfileSettings",
+            "--profile",
+            "PerfOptimized",
+            "--queue",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Dell(DellArgs::Bios {
+                profile: Some(BiosProfile::Performance),
+                queue: true,
+                options: ProfileOptions {
+                    dry_run: true,
+                    yes: false,
+                    ..
+                }
+            })
+        ));
     }
 
     #[test]

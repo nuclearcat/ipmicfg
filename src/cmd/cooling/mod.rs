@@ -12,12 +12,8 @@ use crate::cmd::{confirm, sensors};
 use crate::conn::{Conn, Target};
 use crate::ui;
 
-fn local_system(target: &Target) -> bool {
-    matches!(target, Target::Device(path) if path == "/dev/ipmi0" || path == "/dev/ipmi/0")
-}
-
 pub fn run(conn: &mut Conn, target: &Target, args: &CoolingArgs) -> Result<(), String> {
-    let local = local_system(target);
+    let local = target.is_primary_local();
     if args.racadm.is_some() && !local {
         return Err("--racadm requires the primary local IPMI device".into());
     }
@@ -69,13 +65,14 @@ mod tests {
 
     #[test]
     fn never_mix_remote_or_secondary_bmcs_with_local_evidence() {
-        assert!(local_system(&Target::Device("/dev/ipmi0".into())));
-        assert!(!local_system(&Target::Device("/dev/ipmi1".into())));
-        assert!(!local_system(&Target::Lan {
+        assert!(Target::Device("/dev/ipmi0".into()).is_primary_local());
+        assert!(!Target::Device("/dev/ipmi1".into()).is_primary_local());
+        assert!(!Target::Lan {
             address: "example.org:623".into(),
             username: String::new(),
             password: String::new(),
-        }));
+        }
+        .is_primary_local());
     }
 
     #[test]

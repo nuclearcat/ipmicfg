@@ -12,6 +12,8 @@ directly or over the network.
 | Monitoring | `status` | One-screen overview: power, identity, capabilities |
 | Monitoring | `sensors` | Live sensor readings with OK/WARN/CRIT coloring |
 | Monitoring | `power monitor` | Power draw, available energy counters, history and limits |
+| Monitoring | `dell thermal` / `dell power` / `dell bios` | Read local iDRAC8 settings or a saved RACADM report |
+| Configuration | `dell thermal --profile` / `dell bios --profile` | Preview or change a Dell thermal or BIOS system profile |
 | Monitoring | `cooling` | Dell PCIe cooling policy, local NIC slots and optional Lifecycle Log evidence |
 | Configuration | `cooling pcie-response` | Read, preview or change Dell's chassis-wide third-party PCIe cooling response |
 | Monitoring | `sel` | Read, summarize and clear the System Event Log |
@@ -102,6 +104,9 @@ ipmicfg power budget
 ipmicfg power monitor --dcmi       # standard commands only
 
 # Dell PowerEdge 13G, read-only
+ipmicfg dell thermal
+ipmicfg dell power
+ipmicfg dell bios
 ipmicfg cooling
 ipmicfg cooling --sensors
 ipmicfg cooling --racadm /opt/dell/srvadmin/bin/idracadm7
@@ -203,6 +208,70 @@ When Get Device ID reports Dell IANA 674, ipmicfg can also use the
 [Dell power monitoring commands](https://github.com/ipmitool/ipmitool/blob/master/lib/ipmi_delloem.c).
 Add `--dcmi` to any monitoring command to skip those extensions. Timestamps
 come from the BMC. The two interfaces may use different sampling windows.
+
+## Dell iDRAC8 settings and profiles
+
+Run the following on the managed PowerEdge 13G host with access to
+`/dev/ipmi0` or `/dev/ipmi/0`. These commands use the local iDRAC8 interface
+directly. They require local RACADM access to be enabled in the controller
+and work without installing Dell software. They reject `-H` and secondary
+devices. The local protocol was checked against OpenManage 9.5 and read
+on a PowerEdge R730xd with iDRAC8 firmware 2.40. Other firmware may differ.
+
+| Command | RACADM equivalent | What to look for |
+| --- | --- | --- |
+| `ipmicfg dell thermal` | `racadm get System.ThermalSettings` | Thermal profile, PCIe airflow policy, fan offset and minimum fan speed |
+| `ipmicfg dell bios` | `racadm get BIOS.SysProfileSettings` | System profile, CPU power management, turbo and memory settings |
+| `ipmicfg dell power` | `racadm get System.Power` | PSU redundancy, hot spare, consumption, peaks and power cap |
+
+These commands display selected fields. For minimum fan speed,
+[`255` means automatic](https://dl.dell.com/topicspdf/idrac8-lifecycle-controller-v2757575_users-guide_en-us.pdf#page=54).
+PWM limits describe the configured range. Use `ipmicfg sensors --type Fan`
+for current readings.
+
+To inspect saved output offline, supply up to 64 KiB of English RACADM
+text with `--from FILE` or `--from -`. Importing never opens a BMC
+connection and cannot be combined with profile changes.
+
+```sh
+ipmicfg dell bios --from bios-profile.txt
+racadm get System.ThermalSettings | ipmicfg dell thermal --from -
+```
+
+### Changing a profile
+
+The [BIOS system profile](https://dl.dell.com/topicspdf/idrac8-lifecycle-controller-v2818181_cli-guide_en-us.pdf#page=453)
+controls CPU and memory policy. The [thermal profile](https://dl.dell.com/topicspdf/idrac8-lifecycle-controller-v2818181_cli-guide_en-us.pdf#page=271)
+controls the cooling algorithm. They are independent. Preview each change
+against the live settings first.
+
+```sh
+ipmicfg dell bios --profile performance --dry-run
+ipmicfg dell bios --profile performance --queue --dry-run
+ipmicfg dell thermal --profile performance --dry-run
+```
+
+| Group | Choices |
+| --- | --- |
+| `bios` | `performance` (PerfOptimized), `dapc` (Dell performance per watt), `os` (OS performance per watt), `dense`, `custom` |
+| `thermal` | `default`, `performance` (maximum performance), `minimum-power` |
+
+Remove `--dry-run` to request the change. ipmicfg asks for confirmation
+unless you specify `--yes`, skips redundant writes, checks for a conflicting
+pending profile and verifies the setting after a write. Available profiles
+depend on the server. Profile writes and BIOS jobs have been tested in
+simulation only.
+
+**BIOS changes are staged.** Review pending settings first. Adding
+`--queue` creates a [BIOS configuration job](https://dl.dell.com/topicspdf/idrac8-lifecycle-controller-v2818181_cli-guide_en-us.pdf#page=89)
+for **all pending BIOS changes** on the next manual reboot. You can repeat
+the same profile command with `--queue` after staging. It reuses a matching
+pending value. The job ID confirms submission only. Check the job in
+iDRAC and read the profile after the reboot.
+
+**Neither command reboots the server.** Plan a restart separately to
+activate the selected profile. If a request times out, inspect the current
+and pending values and the iDRAC job queue before retrying.
 
 ## Checking Dell PCIe cooling
 
