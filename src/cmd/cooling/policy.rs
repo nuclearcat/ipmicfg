@@ -2,9 +2,9 @@
 //! The wire flag means "disabled", the inverse of the RACADM value.
 use crate::cli::{CoolingAction, PcieMode};
 use crate::cmd::raw::hex_bytes;
+use crate::cmd::DELL_IANA;
 use crate::ui;
 
-const DELL_IANA: u32 = 674;
 pub(super) const NETFN: u8 = 0x30;
 pub(super) const CMD: u8 = 0xce;
 const GET: [u8; 6] = [1, 0x16, 5, 0, 0, 0];

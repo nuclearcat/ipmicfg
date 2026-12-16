@@ -11,6 +11,7 @@ directly or over the network.
 | --- | --- | --- |
 | Monitoring | `status` | One-screen overview: power, identity, capabilities |
 | Monitoring | `sensors` | Live sensor readings with OK/WARN/CRIT coloring |
+| Monitoring | `power monitor` | Power draw, available energy counters, history and limits |
 | Monitoring | `cooling` | Dell PCIe cooling policy, local NIC slots and optional Lifecycle Log evidence |
 | Configuration | `cooling pcie-response` | Read, preview or change Dell's chassis-wide third-party PCIe cooling response |
 | Monitoring | `sel` | Read, summarize and clear the System Event Log |
@@ -92,6 +93,14 @@ ipmicfg sensors --name CPU --state critical
 ipmicfg sensors --thresholds
 ipmicfg sensors --watch 5
 
+# Power monitoring, read-only
+ipmicfg power monitor              # all available sections
+ipmicfg power consumption          # instantaneous draw and sampling statistics
+ipmicfg power consumption --watch 5
+ipmicfg power history
+ipmicfg power budget
+ipmicfg power monitor --dcmi       # standard commands only
+
 # Dell PowerEdge 13G, read-only
 ipmicfg cooling
 ipmicfg cooling --sensors
@@ -169,6 +178,31 @@ reset` accept `--yes` for deliberate automation. The disruptive power actions
 `--yes` option. The generic `raw` interface also always confirms unless `--yes`
 is supplied because an arbitrary vendor command may change controller or host
 state.
+
+## Monitoring power
+
+`ipmicfg power` still shows chassis state. The four monitoring commands work
+locally and with `-H`. They never set a power cap, clear counters or change
+chassis state. No vendor programs are required.
+
+- `power consumption` (alias `reading`) reports watts and statistics over the
+  controller's sampling period. `--watch N` waits N seconds between readings.
+  Dell controllers can also report amps and remaining power headroom.
+- `power history` shows minimum, average and maximum watts. Dell provides
+  minute, hour, day and week fields with peak and minimum timestamps. Some
+  firmware duplicates the hour values in the minute field. Use `--dcmi` to
+  see only the rolling windows the controller advertises.
+- `power budget` distinguishes a configured cap from an active limit. A
+  disabled cap can still have a stored wattage.
+- `power monitor` combines those reports with cumulative energy in kWh and
+  peak power and current on supported Dell systems. It warns about
+  unavailable sections and fails if no section could be read.
+
+The standard path uses [DCMI power commands](https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/dcmi-v1-1-rev1-0-spec.pdf#page=36).
+When Get Device ID reports Dell IANA 674, ipmicfg can also use the
+[Dell power monitoring commands](https://github.com/ipmitool/ipmitool/blob/master/lib/ipmi_delloem.c).
+Add `--dcmi` to any monitoring command to skip those extensions. Timestamps
+come from the BMC. The two interfaces may use different sampling windows.
 
 ## Checking Dell PCIe cooling
 

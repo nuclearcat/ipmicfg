@@ -131,7 +131,7 @@ pub enum Command {
     #[command(alias = "users")]
     User(UserArgs),
 
-    /// Query or control chassis power.
+    /// Monitor power consumption and limits, or control chassis power.
     Power(PowerArgs),
 
     /// Blink the chassis identify (locate) LED.
@@ -649,10 +649,32 @@ pub enum IdentifyAction {
     Off,
 }
 
+#[derive(Args, Clone, Copy)]
+pub struct PowerSource {
+    /// Use only standard DCMI commands, skipping Dell extensions.
+    #[arg(long)]
+    pub dcmi: bool,
+}
+
 #[derive(Subcommand, Clone, Copy)]
 pub enum PowerAction {
     /// Show current power state (default).
     Status,
+    /// Show consumption, energy counters, history and power limits where supported.
+    Monitor(PowerSource),
+    /// Read current system power and available sampling statistics.
+    #[command(visible_alias = "reading")]
+    Consumption {
+        #[command(flatten)]
+        source: PowerSource,
+        /// Refresh every N seconds until interrupted.
+        #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
+        watch: Option<u64>,
+    },
+    /// Read the controller's power history over supported time windows.
+    History(PowerSource),
+    /// Inspect the power cap and whether it is active.
+    Budget(PowerSource),
     /// Power on.
     On,
     /// Hard power off.
@@ -670,6 +692,34 @@ pub enum PowerAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn power_monitoring_is_separate_from_chassis_controls() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(["ipmicfg", "power"].into_iter().chain(args.iter().copied()))
+        };
+        assert!(matches!(
+            parse(&[]).unwrap().command,
+            Command::Power(PowerArgs { action: None })
+        ));
+        for action in ["monitor", "consumption", "history", "budget"] {
+            assert!(parse(&[action, "--dcmi"]).is_ok());
+            assert!(parse(&[action, "--yes"]).is_err());
+        }
+        let cli = parse(&["reading", "--watch", "5", "--dcmi"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Power(PowerArgs {
+                action: Some(PowerAction::Consumption {
+                    watch: Some(5),
+                    source: PowerSource { dcmi: true }
+                })
+            })
+        ));
+        assert!(parse(&["consumption", "--watch", "0"]).is_err());
+        assert!(parse(&["off", "--dcmi"]).is_err());
+        assert!(parse(&["history", "--watch", "1"]).is_err());
+    }
 
     #[test]
     fn parses_sensor_monitoring_options() {

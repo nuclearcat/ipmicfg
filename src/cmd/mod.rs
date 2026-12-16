@@ -21,6 +21,7 @@ use ipmi_rs::connection::NetFn;
 use crate::conn::Conn;
 
 pub const NETFN_CHASSIS: u8 = 0x00;
+pub const DELL_IANA: u32 = 674;
 const CMD_GET_CHASSIS_STATUS: u8 = 0x01;
 
 /// Decoded "Get Chassis Status" response.
@@ -86,7 +87,7 @@ pub fn manufacturer_name(id: u32) -> Option<&'static str> {
         0x00000B => "HP",
         0x00000E => "Fujitsu Siemens",
         0x000028 => "Dell",
-        0x0002A2 => "Dell",
+        DELL_IANA => "Dell",
         0x00005D => "ASUS",
         0x0000B0 => "Lenovo",
         0x000137 => "Fujitsu",
