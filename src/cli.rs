@@ -111,6 +111,9 @@ pub enum Command {
     /// Read and display sensor values (temperatures, fans, voltages, ...).
     Sensors(SensorsArgs),
 
+    /// Check Dell PCIe cooling and optionally manage its third-party card response.
+    Cooling(CoolingArgs),
+
     /// Inspect or clear the System Event Log (SEL).
     Sel(SelArgs),
 
@@ -174,6 +177,51 @@ pub struct InventoryArgs {
 }
 
 #[derive(Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct CoolingArgs {
+    #[command(subcommand)]
+    pub action: Option<CoolingAction>,
+
+    /// Read this controller's "racadm lclog view -b PCI" output (use - for stdin).
+    #[arg(long, value_name = "FILE", conflicts_with = "racadm")]
+    pub lclog: Option<PathBuf>,
+
+    /// Also query the local Lifecycle Log using this trusted RACADM executable.
+    #[arg(long, value_name = "ABSOLUTE_PATH", conflicts_with = "host")]
+    pub racadm: Option<PathBuf>,
+
+    /// Also read temperature and fan sensors (slower).
+    #[arg(long)]
+    pub sensors: bool,
+}
+
+#[derive(Subcommand)]
+pub enum CoolingAction {
+    /// Get or change extra cooling for all third-party cards in this PowerEdge 13G chassis.
+    PcieResponse {
+        #[arg(value_enum, default_value = "status")]
+        mode: PcieMode,
+
+        /// Show the planned change without sending a write.
+        #[arg(long, conflicts_with = "yes")]
+        dry_run: bool,
+
+        /// Skip the confirmation prompt for an explicit change.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
+pub enum PcieMode {
+    Status,
+    /// Restore Dell's extra airflow response.
+    Enable,
+    /// Remove extra airflow. Verify every PCIe card's cooling requirements first.
+    Disable,
+}
+
+#[derive(Args, Default)]
 pub struct SensorsArgs {
     /// Only show sensors whose type name contains this string (e.g. "Temp", "Fan").
     #[arg(short, long, value_name = "TYPE")]

@@ -4,7 +4,7 @@
 //! library. Provides three pillars of day-to-day BMC work:
 //!
 //! * **Initial configuration** — `lan`, `boot`, `user`, `power`, `identify`, `bmc`
-//! * **Monitoring** — `status`, `sensors`, `sel`
+//! * **Monitoring** — `status`, `sensors`, `cooling`, `sel`
 //! * **Inventory** — `inventory` (FRU + device discovery)
 
 mod cli;
@@ -51,6 +51,7 @@ fn run(cli: &Cli) -> Result<(), String> {
     match &cli.command {
         Command::Status => cmd::status::run(&mut conn),
         Command::Sensors(args) => cmd::sensors::run(&mut conn, args),
+        Command::Cooling(args) => cmd::cooling::run(&mut conn, &target, args),
         Command::Sel(args) => cmd::sel::run(&mut conn, args),
         Command::Inventory(args) => cmd::inventory::run(&mut conn, args),
         Command::Lan(args) => cmd::lan::run(&mut conn, args),

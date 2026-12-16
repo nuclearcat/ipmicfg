@@ -3,6 +3,7 @@
 pub mod bmc;
 pub mod boot;
 mod cisco;
+pub mod cooling;
 mod fujitsu;
 pub mod identify;
 pub mod inventory;
