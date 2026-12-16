@@ -11,6 +11,8 @@ directly or over the network.
 | --- | --- | --- |
 | Monitoring | `status` | One-screen overview: power, identity, capabilities |
 | Monitoring | `sensors` | Live sensor readings with OK/WARN/CRIT coloring |
+| Monitoring | `cooling` | Dell PCIe cooling policy, local NIC slots and optional Lifecycle Log evidence |
+| Configuration | `cooling pcie-response` | Read, preview or change Dell's chassis-wide third-party PCIe cooling response |
 | Monitoring | `sel` | Read, summarize and clear the System Event Log |
 | Diagnostics | `raw` | Send a guarded raw IPMI request and inspect its response |
 | Inventory | `inventory` (alias `fru`) | BMC identity, all logical FRUs, raw export, detected devices |
@@ -90,6 +92,15 @@ ipmicfg sensors --name CPU --state critical
 ipmicfg sensors --thresholds
 ipmicfg sensors --watch 5
 
+# Dell PowerEdge 13G, read-only
+ipmicfg cooling
+ipmicfg cooling --sensors
+ipmicfg cooling --racadm /opt/dell/srvadmin/bin/idracadm7
+racadm lclog view -b PCI | ipmicfg cooling --lclog -
+ipmicfg cooling --lclog /path/to/racadm-pci.txt
+ipmicfg cooling pcie-response status
+ipmicfg cooling pcie-response disable --dry-run
+
 # System Event Log
 ipmicfg sel                        # list
 ipmicfg sel info                   # summary
@@ -158,6 +169,48 @@ reset` accept `--yes` for deliberate automation. The disruptive power actions
 `--yes` option. The generic `raw` interface also always confirms unless `--yes`
 is supplied because an arbitrary vendor command may change controller or host
 state.
+
+## Checking Dell PCIe cooling
+
+`cooling` uses Get Device ID and the [Dell PowerEdge 13G IPMI commands](https://www.dell.com/support/kbdoc/en-us/000135682/how-to-disable-the-third-party-pcie-card-default-cooling-response-on-poweredge-13g-servers).
+It requires a Dell BMC reporting IANA 674 and rejects unexpected responses.
+The default check is read-only and needs no vendor utilities. Add `--sensors`
+for a snapshot of the fan and temperature sensors.
+
+- **ThirdPartyPCIFanResponse** shows whether the additional airflow policy is
+  enabled. The setting alone cannot tell you whether it has increased RPM.
+- **Local PCI network devices** lists the chip ID and the board's subsystem ID.
+  A non-Dell subsystem vendor is a clue. The firmware may also detect other
+  types of cards. Linux sysfs and SMBIOS Type 9 provide best-effort slot
+  matching for the primary local IPMI device. A question mark means unknown.
+  Remote and secondary BMC queries skip local inventory and local RACADM.
+- **PCI3018** is [Dell's third-party PCI detection event](https://dl.dell.com/topicspdf/idrac7-8-lifecycle-controller-v2505050_users-guide_en-us.pdf#page=57)
+  in the Lifecycle Log. The IPMI System Event Log is separate. Use
+  `--racadm /absolute/path/to/racadm` to run a trusted local executable with
+  `lclog view -b PCI -n 10`. This optional query can take several seconds.
+  Alternatively supply the same controller's English RACADM text with
+  `--lclog FILE` or `--lclog -` (stdin, up to 4 MiB). The log's origin cannot
+  be verified from text. A match records historical detection and uses the
+  controller's clock. A missing match in a limited log is inconclusive.
+  Neither a card's slot nor its contribution to fan power is encoded by this event.
+
+### Managing the extra PCIe airflow response
+
+`ipmicfg cooling pcie-response` defaults to `status`. Use `disable --dry-run`
+or `enable --dry-run` to check the current setting and preview a change.
+This controls the extra airflow for **all third-party PCIe cards in the chassis**.
+It leaves normal automatic thermal control in place and does not clear the
+Lifecycle Log. Insufficient airflow can overheat cards even when CPU and
+inlet temperatures look normal. Verify each card's cooling requirements and
+temperatures under load before reducing airflow.
+
+Use `ipmicfg cooling pcie-response disable` to remove this response.
+Use `ipmicfg cooling pcie-response enable` to restore it. Both operations
+read the existing policy first, skip redundant writes, ask for confirmation
+unless `--yes` is supplied, and verify successful writes with a second GET.
+If the connection fails during a change, check `status` before retrying.
+The setting is independent of alert forwarding. The tool never sets a
+fixed fan speed.
 
 ## Notes & limitations
 
