@@ -14,6 +14,77 @@ fn run(args: &[&str], stdin: &[u8]) -> Output {
     process.wait_with_output().unwrap()
 }
 
+fn offline_output(args: &[&str]) -> String {
+    let out = run(args, &[]);
+    assert!(
+        out.status.success() && out.stderr.is_empty(),
+        "{args:?} {out:?}"
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn vendor_help_is_consistent_and_includes_safe_examples() {
+    for vendor in ["dell", "fujitsu"] {
+        for leaf in ["bios", "thermal", "power"] {
+            let guide = offline_output(&[vendor, leaf, "--help"]);
+            assert_eq!(offline_output(&[vendor, leaf, "help"]), guide);
+            assert_eq!(offline_output(&["help", vendor, leaf]), guide);
+            assert!(guide.contains(&format!("Usage: ipmicfg {vendor} {leaf}")));
+            assert!(guide.contains("Examples"));
+            assert_eq!(guide.contains("--host"), vendor == "fujitsu");
+            if leaf == "bios" {
+                assert!(guide.contains("bios list") && guide.contains("--dry-run"));
+                assert!(guide.contains("manual reboot"));
+            }
+        }
+    }
+    let dell = offline_output(&["dell", "BIOS.SysProfileSettings", "help"]);
+    assert!(dell.contains("ALL pending BIOS changes"));
+    let fujitsu = offline_output(&["irmc", "bios", "help"]);
+    assert!(fujitsu.contains("--irmc") && fujitsu.contains("eLCM"));
+}
+
+#[test]
+fn trailing_help_exits_before_connecting_or_opening_input() {
+    for args in [
+        &["status", "help"][..],
+        &["raw", "help"],
+        &["sel", "delete", "help"],
+        &["user", "name", "help"],
+        &["dell", "bios", "--no-color", "help"],
+        &["fujitsu", "thermal", "help", "--no-color"],
+        &["fujitsu", "bios", "--from", "missing.json", "help"],
+        &["-H", "invalid", "fujitsu", "power", "help"],
+    ] {
+        assert!(offline_output(args).contains("Usage: ipmicfg"), "{args:?}");
+    }
+}
+
+#[test]
+fn bios_lists_are_offline_and_distinguish_individual_controls() {
+    for (vendor, model, profile) in [
+        ("fujitsu", "RX2540 M1", "balanced-energy"),
+        ("dell", "R730xd", "dapc"),
+    ] {
+        let text = offline_output(&[vendor, "bios", "list"]);
+        assert_eq!(
+            offline_output(&["-d", "/missing", vendor, "bios", "--no-color", "list"]),
+            text
+        );
+        for term in [
+            model,
+            "Offline",
+            profile,
+            "Hyper-Threading",
+            "cannot change these individually",
+        ] {
+            assert!(text.contains(term), "{term} in {text}");
+        }
+        assert!(text.lines().all(|line| line.chars().count() <= 80));
+    }
+}
+
 #[test]
 fn saved_reports_work_offline_and_omit_unrelated_keys() {
     for (group, data, expected) in [

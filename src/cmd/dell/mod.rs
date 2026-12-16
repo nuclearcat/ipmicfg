@@ -95,6 +95,7 @@ pub fn run(conn: &mut Conn, path: &str, args: &DellArgs) -> Result<(), String> {
     };
     match args {
         DellArgs::Bios {
+            action: None,
             profile: Some(p),
             options,
             queue,

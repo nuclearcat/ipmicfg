@@ -83,6 +83,34 @@ Global options:
     --no-color                      Disable colored output
 ```
 
+## Command help and BIOS settings
+
+Append `help` or `--help` to a command for usage and examples. The Dell
+and Fujitsu guides cover BIOS, thermal and power commands. Both `bios list`
+commands work offline without root or access to a controller.
+
+```sh
+ipmicfg fujitsu bios help
+ipmicfg fujitsu bios list
+ipmicfg dell bios help
+ipmicfg dell bios list
+```
+
+Each list starts with the profiles ipmicfg can stage, followed by other
+performance settings in the model's BIOS setup. ipmicfg cannot change those
+settings individually. The list is a reference. Availability depends on the
+installed CPU, firmware and selected profile.
+
+| Model | BIOS profile supported by ipmicfg | Reference for individual settings |
+| --- | --- | --- |
+| Dell PowerEdge R730xd | System profile through local iDRAC8 | [Processor settings](https://dl.dell.com/topicspdf/poweredge-r730xd_owners-manual_en-us.pdf#page=52) and [system profile settings](https://dl.dell.com/topicspdf/poweredge-r730xd_owners-manual_en-us.pdf#page=61) |
+| Fujitsu PRIMERGY RX2540 M1 | Energy Performance through iRMC S4 eLCM | [D3289 BIOS Setup Utility, pp. 22–31](https://device.report/m/ac5f7a5d4226bc0f54558cbbf15ee6b271d921ea664d828b100cc1143de2b424) |
+
+To see reported values, use `ipmicfg dell bios` on the Dell host. On Fujitsu,
+`ipmicfg fujitsu bios` reads firmware and CPU data over IPMI. Use
+`ipmicfg fujitsu bios --from SystemConfig.json` or `--irmc HOST --user NAME`
+to read the energy policy from a stored snapshot, which can be stale.
+
 ## Examples
 
 ```sh

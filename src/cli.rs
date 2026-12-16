@@ -1,15 +1,18 @@
 //! Command-line interface definition.
+mod help;
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::error::ErrorKind;
+use clap::{Args, ColorChoice, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
 use crate::conn::Target;
 
 /// ipmicfg — an intuitive IPMI/BMC tool for configuration, monitoring and inventory.
 #[derive(Parser)]
-#[command(name = "ipmicfg", version, about, long_about = None)]
+#[command(name = "ipmicfg", version, about, long_about = None, max_term_width = 80)]
 pub struct Cli {
     #[command(flatten)]
     pub conn: ConnOpts,
@@ -23,6 +26,39 @@ pub struct Cli {
 }
 
 impl Cli {
+    /// Clap handles "help <command>" and "<group> help" itself. At the
+    /// end of a leaf command, accept an otherwise rejected word "help".
+    /// Parse normally first so filenames, filters and names keep their values.
+    pub fn parse_args() -> Self {
+        Self::parse_with_help(std::env::args_os().collect()).unwrap_or_else(|err| err.exit())
+    }
+
+    fn parse_with_help(mut args: Vec<OsString>) -> clap::error::Result<Self> {
+        // Clap prints help and parse errors before ui::init_color runs.
+        let mut cmd = Self::command();
+        let mut flags = args.iter().skip(1).take_while(|arg| *arg != "--");
+        if flags.any(|arg| arg == "--no-color") {
+            cmd = cmd.color(ColorChoice::Never);
+        }
+        let mut matches = cmd.try_get_matches_from_mut(&args).map_err(|err| {
+            if !err.use_stderr() || args.iter().any(|arg| arg == "--") {
+                return err;
+            }
+            let last = args.iter_mut().rev().find(|arg| *arg != "--no-color");
+            if let Some(word) = last.filter(|arg| *arg == "help") {
+                *word = "--help".into();
+                // A second parse may only display help, never run a command.
+                if let Err(help) = cmd.try_get_matches_from_mut(args) {
+                    if help.kind() == ErrorKind::DisplayHelp {
+                        return help;
+                    }
+                }
+            }
+            err
+        })?;
+        Self::from_arg_matches_mut(&mut matches)
+    }
+
     pub fn timeout(&self) -> Duration {
         // Reading a firmware bank on iRMC S4 can take over two seconds.
         let default = match self.command {
@@ -38,16 +74,27 @@ impl Cli {
 
 #[derive(Args)]
 pub struct ConnOpts {
-    /// Remote BMC over LAN, as `user:password@host[:port]` (uses RMCP/RMCP+).
-    /// When omitted, the local device is used.
-    #[arg(short = 'H', long, global = true, value_name = "USER:PASS@HOST")]
+    /// Connect over IPMI LAN (optional :port).
+    #[arg(
+        short = 'H',
+        long,
+        global = true,
+        value_name = "USER:PASS@HOST",
+        help_heading = "IPMI connection"
+    )]
     pub host: Option<String>,
 
-    /// Local IPMI device path (defaults to /dev/ipmi0).
-    #[arg(short, long, global = true, value_name = "PATH")]
+    /// Local device (default /dev/ipmi0).
+    #[arg(
+        short,
+        long,
+        global = true,
+        value_name = "PATH",
+        help_heading = "IPMI connection"
+    )]
     pub device: Option<String>,
 
-    /// Response timeout in ms (default 2000, or 10000 for fujitsu bios and HTTPS).
+    /// Timeout in ms (2000, or 10000 for Fujitsu BIOS and HTTPS).
     #[arg(long, global = true, value_name = "MS")]
     pub timeout_ms: Option<u64>,
 }
@@ -123,11 +170,19 @@ pub enum Command {
     Cooling(CoolingArgs),
 
     /// Inspect Dell iDRAC8 settings or manage local thermal and BIOS profiles.
-    #[command(subcommand)]
+    #[command(
+        subcommand,
+        defer = help::dell,
+        after_help = "Examples       ipmicfg dell bios help\nBIOS settings  ipmicfg dell bios list"
+    )]
     Dell(DellArgs),
 
     /// Inspect Fujitsu PRIMERGY hardware or manage iRMC power and BIOS profiles.
-    #[command(subcommand, visible_alias = "irmc")]
+    #[command(
+        subcommand,
+        visible_alias = "irmc",
+        after_help = "Examples       ipmicfg fujitsu bios help\nBIOS settings  ipmicfg fujitsu bios list"
+    )]
     Fujitsu(FujitsuArgs),
 
     /// Inspect or clear the System Event Log (SEL).
@@ -162,35 +217,61 @@ pub enum Command {
     Raw(RawArgs),
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+pub enum BiosAction {
+    /// List profile choices and documented BIOS controls offline.
+    List,
+}
+
 #[derive(Subcommand)]
 pub enum FujitsuArgs {
-    /// DCMI, component watts and PSU status, or the iRMC power control mode.
+    /// Show power readings or manage the iRMC power mode.
+    #[command(help_template = help::GUIDE, after_help = help::FUJITSU_POWER)]
     Power {
-        /// Change the iRMC power control mode through eLCM.
-        #[arg(long, value_enum, ignore_case = true, requires = "profile_source")]
-        profile: Option<IrmcPowerProfile>,
         #[command(flatten)]
         options: FujitsuProfileOptions,
+        /// Set the iRMC power mode.
+        #[arg(
+            long,
+            value_enum,
+            value_name = "MODE",
+            ignore_case = true,
+            requires = "profile_source"
+        )]
+        profile: Option<IrmcPowerProfile>,
     },
     /// Temperatures, fan speeds and fan power.
+    #[command(help_template = help::GUIDE, after_help = help::FUJITSU_THERMAL)]
     Thermal {
         /// Include the thresholds reported by the controller.
         #[arg(long)]
         thresholds: bool,
     },
-    /// Firmware and CPU information, or the BIOS energy performance policy.
+    /// Show firmware and CPUs or manage the BIOS energy profile.
+    #[command(help_template = help::GUIDE, after_help = help::FUJITSU_BIOS)]
     Bios {
-        /// Number of CPU sockets to query, starting at socket 0.
-        #[arg(long, default_value_t = 2, conflicts_with = "profile_source", value_parser = clap::value_parser!(u8).range(1..=8))]
+        #[arg(value_enum, value_name = "list", conflicts_with_all = [
+            "sockets", "profile", "configure_policy", "from", "irmc", "user",
+            "password_stdin", "ca_cert", "dry_run", "yes"
+        ])]
+        action: Option<BiosAction>,
+        /// CPU sockets to read over IPMI (1 to 8).
+        #[arg(long, value_name = "N", default_value_t = 2, conflicts_with = "profile_source", value_parser = clap::value_parser!(u8).range(1..=8))]
         sockets: u8,
-        /// Stage an energy policy through eLCM for a later manual reboot.
-        #[arg(long, value_enum, ignore_case = true, requires = "profile_source")]
-        profile: Option<IrmcBiosProfile>,
-        /// Also set Power Technology to Custom and enable Override OS Energy Performance.
-        #[arg(long, requires = "profile")]
-        configure_policy: bool,
         #[command(flatten)]
         options: FujitsuProfileOptions,
+        /// Stage a BIOS energy profile.
+        #[arg(
+            long,
+            value_enum,
+            value_name = "MODE",
+            ignore_case = true,
+            requires = "profile_source"
+        )]
+        profile: Option<IrmcBiosProfile>,
+        /// Set Power Technology to Custom and enable the OS energy override.
+        #[arg(long, requires = "profile")]
+        configure_policy: bool,
     },
 }
 
@@ -255,25 +336,53 @@ pub enum IrmcBiosProfile {
 
 #[derive(Subcommand)]
 pub enum DellArgs {
-    /// System.ThermalSettings — thermal profile, fan offsets and limits.
-    #[command(aliases = ["System.ThermalSettings", "system.thermalsettings"])]
+    /// Show fan settings and manage the local iDRAC8 thermal profile.
+    #[command(
+        aliases = ["System.ThermalSettings", "system.thermalsettings"],
+        help_template = help::GUIDE,
+        after_help = help::DELL_THERMAL
+    )]
     Thermal {
-        /// Set the thermal profile. Restart separately to activate the change.
-        #[arg(long, value_enum, ignore_case = true, conflicts_with = "from")]
+        /// Set the thermal profile.
+        #[arg(
+            long,
+            value_enum,
+            value_name = "MODE",
+            ignore_case = true,
+            conflicts_with = "from"
+        )]
         profile: Option<ThermalProfile>,
         #[command(flatten)]
         options: ProfileOptions,
     },
-    /// System.Power — metering, power limits, PSU redundancy and hot spare.
-    #[command(aliases = ["System.Power", "system.power"])]
+    /// Show power use, limits, PSU redundancy and hot spare.
+    #[command(
+        aliases = ["System.Power", "system.power"],
+        help_template = help::GUIDE,
+        after_help = help::DELL_POWER
+    )]
     Power(DellInput),
-    /// BIOS.SysProfileSettings — system profile, processor and memory policy.
-    #[command(aliases = ["BIOS.SysProfileSettings", "bios.sysprofilesettings"])]
+    /// Show CPU and memory policy or manage the Dell BIOS system profile.
+    #[command(
+        aliases = ["BIOS.SysProfileSettings", "bios.sysprofilesettings"],
+        help_template = help::GUIDE,
+        after_help = help::DELL_BIOS
+    )]
     Bios {
-        /// Stage a BIOS system profile. Requires a BIOS job and a later reboot.
-        #[arg(long, value_enum, ignore_case = true, conflicts_with = "from")]
+        #[arg(value_enum, value_name = "list", conflicts_with_all = [
+            "from", "profile", "queue", "dry_run", "yes"
+        ])]
+        action: Option<BiosAction>,
+        /// Stage a system profile.
+        #[arg(
+            long,
+            value_enum,
+            value_name = "MODE",
+            ignore_case = true,
+            conflicts_with = "from"
+        )]
         profile: Option<BiosProfile>,
-        /// Queue all pending BIOS changes for the next manual reboot.
+        /// Queue ALL pending BIOS settings for the next manual reboot.
         #[arg(long, requires = "profile")]
         queue: bool,
         #[command(flatten)]
@@ -875,6 +984,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn help_preserves_literal_arguments_and_errors() {
+        let parse =
+            |args: &str| Cli::parse_with_help(args.split_whitespace().map(Into::into).collect());
+        for line in [
+            "ipmicfg fujitsu bios --from help",
+            "ipmicfg dell bios --from help",
+            "ipmicfg sensors --name help",
+            "ipmicfg user name 3 help",
+            "ipmicfg user name 3 -- help",
+        ] {
+            assert!(parse(line).is_ok(), "{line}");
+        }
+        for line in [
+            "ipmicfg fujitsu bios --sockets help",
+            "ipmicfg dell bios --profile help",
+            "ipmicfg fujitsu bios -- help",
+            "ipmicfg raw 0xff help",
+            "ipmicfg status --typo help",
+        ] {
+            assert!(parse(line).is_err_and(|e| e.use_stderr()), "{line}");
+        }
+    }
+
+    #[test]
+    fn bios_list_rejects_profile_sources_and_changes_in_either_order() {
+        for (vendor, extra) in
+            [
+                ("dell", "--queue"),
+                ("dell", "--profile performance --dry-run"),
+                ("fujitsu", "--sockets 2"),
+                ("fujitsu", "--configure-policy"),
+                ("fujitsu", "--irmc example.invalid --user operator"),
+                ("fujitsu", "--from - --profile performance --dry-run"),
+            ]
+            .into_iter()
+            .chain(["dell", "fujitsu"].into_iter().flat_map(|vendor| {
+                ["--from -", "--yes", "--dry-run"].map(|option| (vendor, option))
+            }))
+        {
+            for args in [format!("list {extra}"), format!("{extra} list")] {
+                let line = format!("ipmicfg {vendor} bios {args}");
+                assert!(
+                    Cli::try_parse_from(line.split_whitespace())
+                        .is_err_and(|e| e.kind() == ErrorKind::ArgumentConflict),
+                    "{line}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn fujitsu_hardware_queries_use_bounded_sockets_and_allow_timeout_overrides() {
         let parse = |args: &[&str]| {
             Cli::try_parse_from(["ipmicfg", "irmc"].into_iter().chain(args.iter().copied()))
@@ -1011,6 +1171,7 @@ mod tests {
         assert!(matches!(
             cli.command,
             Command::Dell(DellArgs::Bios {
+                action: None,
                 profile: Some(BiosProfile::Performance),
                 queue: true,
                 options: ProfileOptions {

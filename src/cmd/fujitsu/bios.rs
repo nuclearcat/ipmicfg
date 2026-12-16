@@ -106,19 +106,20 @@ pub(super) fn show(
     device: &DeviceId,
     sockets: u8,
 ) -> Result<(), String> {
+    const WIDTH: usize = 15;
     ui::header("Fujitsu iRMC and BIOS");
     if target.is_primary_local() {
         for (key, file) in [("Server", "product_name"), ("BIOS", "bios_version")] {
             if let Ok(s) = std::fs::read_to_string(format!("/sys/class/dmi/id/{file}")) {
                 let s = s.trim();
                 if !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control) {
-                    ui::kv(key, s, 20);
+                    ui::kv(key, s, WIDTH);
                 }
             }
         }
     }
     if let Some(ver) = device.aux_revision.and_then(revision) {
-        ui::kv("iRMC firmware", &ver, 20);
+        ui::kv("iRMC firmware", &ver, WIDTH);
     }
     let mut ok = false;
     let mut query = |name: String, op: Read| -> Result<(), String> {
@@ -136,9 +137,9 @@ pub(super) fn show(
         match op.decode(&reply) {
             Ok(value) => {
                 ok = true;
-                ui::kv(&name, &value, 20);
+                ui::kv(&name, &value, WIDTH);
             }
-            Err(e) => ui::kv(&name, &format!("unavailable ({e})"), 20),
+            Err(e) => ui::kv(&name, &format!("unavailable ({e})"), WIDTH),
         }
         Ok(())
     };
@@ -148,10 +149,17 @@ pub(super) fn show(
     for socket in 0..sockets {
         query(format!("CPU{} at POST", socket + 1), Read::Cpu(socket))?;
     }
-    println!();
     if !ok {
         return Err("no Fujitsu OEM firmware or CPU data available".into());
     }
+    ui::kv(
+        "Energy profile",
+        "Use --from FILE or --irmc HOST --user NAME for eLCM.",
+        WIDTH,
+    );
+    ui::kv("BIOS settings", "ipmicfg fujitsu bios list", WIDTH);
+    ui::kv("Examples", "ipmicfg fujitsu bios help", WIDTH);
+    println!();
     Ok(())
 }
 

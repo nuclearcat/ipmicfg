@@ -28,7 +28,7 @@ assets = [
 
 [dependencies]
 base64 = "0.23"
-clap = { version = "4.5", features = ["derive"] }
+clap = { version = "4.5", features = ["derive", "wrap_help"] }
 libc = "0.2"
 ipmi-rs = { git = "https://github.com/datdenkikniet/ipmi-rs.git" }
 rpassword = "7.5"

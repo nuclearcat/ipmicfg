@@ -13,14 +13,12 @@ mod conn;
 mod fru;
 mod ui;
 
-use clap::Parser;
-
 use cli::{Cli, Command};
 use conn::Conn;
 
 fn main() -> std::process::ExitCode {
     restore_default_sigpipe();
-    let cli = Cli::parse();
+    let cli = Cli::parse_args();
     ui::init_color(cli.no_color);
 
     match run(&cli) {
@@ -44,6 +42,10 @@ fn restore_default_sigpipe() {
 }
 
 fn run(cli: &Cli) -> Result<(), String> {
+    if let Some(reference) = cli.command.bios_reference() {
+        println!("{reference}");
+        return Ok(());
+    }
     if let Command::Fujitsu(args) = &cli.command {
         if let Some(result) = cmd::fujitsu::run_profile(args, &cli.conn, cli.timeout()) {
             return result;
