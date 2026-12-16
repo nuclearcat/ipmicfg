@@ -1,0 +1,26 @@
+{
+  "Server": {
+    "@Version": "1.01",
+    "SystemConfig": {
+      "IrmcConfig": {
+        "@Version": "1.04",
+        "PowerSetting": {
+          "ControlMode": "Automatic",
+          "MonitoringEnabled": true
+        },
+        "ServerManagement": {
+          "PermanentBiosConfigStorageEnabled": true
+        }
+      },
+      "BiosConfig": {
+        "@Version": "1.03",
+        "CpuConfig": {
+          "PowerTechnology": "Custom",
+          "OsEnergyPerformanceOverrideEnabled": true,
+          "EnergyPerformanceMode": "BalancedPerformance",
+          "TurboModeEnabled": true
+        }
+      }
+    }
+  }
+}

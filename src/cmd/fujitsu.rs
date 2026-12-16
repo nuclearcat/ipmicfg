@@ -1,9 +1,17 @@
-//! Fujitsu iRMC OEM protocol helpers.
+//! Fujitsu iRMC reports and OEM protocol helpers.
 //!
 //! Implements `F5 43 - Get SEL entry long text` from the iRMC S4
 //! "Concepts and Interfaces" guide.  This asks the controller firmware to
 //! translate its own vendor events instead of maintaining an incomplete table
 //! of OEM event bytes in the client.
+
+mod bios;
+mod platform;
+mod profile;
+
+pub(super) use bios::revision;
+pub(crate) use platform::run;
+pub(crate) use profile::run as run_profile;
 
 use ipmi_rs::app::GetDeviceId;
 use ipmi_rs::connection::NetFn;
@@ -16,9 +24,10 @@ use crate::ui::{self, Align, Cell, Table};
 
 const NETFN_OEM_GROUP: u8 = 0x2E;
 const CMD_IRMC: u8 = 0xF5;
+pub(super) const IRMC_IANA: u32 = 0x002880;
 const FUJITSU_IANA_LE: [u8; 3] = [0x80, 0x28, 0x00];
 const GET_SEL_ENTRY_LONG_TEXT: u8 = 0x43;
-const FUJITSU_MANUFACTURER_IDS: [u32; 3] = [0x00000E, 0x000137, 0x002880];
+const FUJITSU_MANUFACTURER_IDS: [u32; 3] = [0x00000E, 0x000137, IRMC_IANA];
 
 // Documented maximum on Pilot-1 designs. It also keeps pagination exercised
 // and avoids assuming that every local IPMI driver accepts a 100-byte chunk.

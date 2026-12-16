@@ -22,6 +22,20 @@ pub struct Cli {
     pub command: Command,
 }
 
+impl Cli {
+    pub fn timeout(&self) -> Duration {
+        // Reading a firmware bank on iRMC S4 can take over two seconds.
+        let default = match self.command {
+            Command::Fujitsu(FujitsuArgs::Bios { .. }) => 10_000,
+            Command::Fujitsu(FujitsuArgs::Power { ref options, .. }) if options.irmc.is_some() => {
+                10_000
+            }
+            _ => 2_000,
+        };
+        Duration::from_millis(self.conn.timeout_ms.unwrap_or(default))
+    }
+}
+
 #[derive(Args)]
 pub struct ConnOpts {
     /// Remote BMC over LAN, as `user:password@host[:port]` (uses RMCP/RMCP+).
@@ -29,30 +43,24 @@ pub struct ConnOpts {
     #[arg(short = 'H', long, global = true, value_name = "USER:PASS@HOST")]
     pub host: Option<String>,
 
-    /// Local IPMI device path (used when --host is not given).
-    #[arg(
-        short,
-        long,
-        global = true,
-        default_value = "/dev/ipmi0",
-        value_name = "PATH"
-    )]
-    pub device: String,
+    /// Local IPMI device path (defaults to /dev/ipmi0).
+    #[arg(short, long, global = true, value_name = "PATH")]
+    pub device: Option<String>,
 
-    /// Response timeout in milliseconds.
-    #[arg(long, global = true, default_value_t = 2000, value_name = "MS")]
-    pub timeout_ms: u64,
+    /// Response timeout in ms (default 2000, or 10000 for fujitsu bios and HTTPS).
+    #[arg(long, global = true, value_name = "MS")]
+    pub timeout_ms: Option<u64>,
 }
 
 impl ConnOpts {
-    pub fn timeout(&self) -> Duration {
-        Duration::from_millis(self.timeout_ms)
+    pub fn device_path(&self) -> &str {
+        self.device.as_deref().unwrap_or("/dev/ipmi0")
     }
 
     /// Resolve the connection target from the provided options.
     pub fn target(&self) -> Result<Target, String> {
         match &self.host {
-            None => Ok(Target::Device(self.device.clone())),
+            None => Ok(Target::Device(self.device_path().to_owned())),
             Some(spec) => {
                 let (creds, address) = spec.rsplit_once('@').ok_or_else(|| {
                     "invalid --host: expected `user:password@host[:port]`".to_string()
@@ -118,6 +126,10 @@ pub enum Command {
     #[command(subcommand)]
     Dell(DellArgs),
 
+    /// Inspect Fujitsu PRIMERGY hardware or manage iRMC power and BIOS profiles.
+    #[command(subcommand, visible_alias = "irmc")]
+    Fujitsu(FujitsuArgs),
+
     /// Inspect or clear the System Event Log (SEL).
     Sel(SelArgs),
 
@@ -148,6 +160,97 @@ pub enum Command {
 
     /// Send an arbitrary IPMI request for protocol diagnostics.
     Raw(RawArgs),
+}
+
+#[derive(Subcommand)]
+pub enum FujitsuArgs {
+    /// DCMI, component watts and PSU status, or the iRMC power control mode.
+    Power {
+        /// Change the iRMC power control mode through eLCM.
+        #[arg(long, value_enum, ignore_case = true, requires = "profile_source")]
+        profile: Option<IrmcPowerProfile>,
+        #[command(flatten)]
+        options: FujitsuProfileOptions,
+    },
+    /// Temperatures, fan speeds and fan power.
+    Thermal {
+        /// Include the thresholds reported by the controller.
+        #[arg(long)]
+        thresholds: bool,
+    },
+    /// Firmware and CPU information, or the BIOS energy performance policy.
+    Bios {
+        /// Number of CPU sockets to query, starting at socket 0.
+        #[arg(long, default_value_t = 2, conflicts_with = "profile_source", value_parser = clap::value_parser!(u8).range(1..=8))]
+        sockets: u8,
+        /// Stage an energy policy through eLCM for a later manual reboot.
+        #[arg(long, value_enum, ignore_case = true, requires = "profile_source")]
+        profile: Option<IrmcBiosProfile>,
+        /// Also set Power Technology to Custom and enable Override OS Energy Performance.
+        #[arg(long, requires = "profile")]
+        configure_policy: bool,
+        #[command(flatten)]
+        options: FujitsuProfileOptions,
+    },
+}
+
+#[derive(Args)]
+pub struct FujitsuProfileOptions {
+    /// Read eLCM JSON or, for power, IPMIVIEW.SCD. Use - for stdin.
+    #[arg(
+        long,
+        group = "profile_source",
+        value_name = "FILE",
+        conflicts_with = "yes"
+    )]
+    pub from: Option<PathBuf>,
+    /// Use the iRMC HTTPS profile store instead of IPMI. Prompts for the password.
+    #[arg(
+        long,
+        group = "profile_source",
+        value_name = "HOST[:PORT]",
+        requires = "user"
+    )]
+    pub irmc: Option<String>,
+    /// iRMC HTTPS account name.
+    #[arg(long, requires = "irmc", value_name = "NAME")]
+    pub user: Option<String>,
+    /// Read one password line from standard input instead of prompting.
+    #[arg(long, requires = "irmc")]
+    pub password_stdin: bool,
+    /// Trust this PEM CA certificate for the HTTPS connection.
+    #[arg(long, requires = "irmc", value_name = "FILE")]
+    pub ca_cert: Option<PathBuf>,
+    /// Preview the exact change without submitting a job.
+    #[arg(long, requires = "profile", conflicts_with = "yes")]
+    pub dry_run: bool,
+    /// Skip confirmation for this profile change.
+    #[arg(long, requires = "profile")]
+    pub yes: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum IrmcPowerProfile {
+    #[value(alias = "best-performance", alias = "BestPerformance")]
+    Performance,
+    #[value(alias = "MinimumPower")]
+    MinimumPower,
+    Automatic,
+    #[value(alias = "LowNoise")]
+    LowNoise,
+    Disabled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum IrmcBiosProfile {
+    #[value(alias = "OptimizedPerformance")]
+    Performance,
+    #[value(alias = "BalancedPerformance")]
+    BalancedPerformance,
+    #[value(alias = "BalancedEnergy")]
+    BalancedEnergy,
+    #[value(alias = "EnergyEfficient")]
+    EnergyEfficient,
 }
 
 #[derive(Subcommand)]
@@ -772,6 +875,84 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fujitsu_hardware_queries_use_bounded_sockets_and_allow_timeout_overrides() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(["ipmicfg", "irmc"].into_iter().chain(args.iter().copied()))
+        };
+        assert_eq!(parse(&["bios"]).unwrap().timeout(), Duration::from_secs(10));
+        assert_eq!(
+            parse(&["thermal", "--thresholds"]).unwrap().timeout(),
+            Duration::from_secs(2)
+        );
+        assert_eq!(parse(&["power"]).unwrap().timeout(), Duration::from_secs(2));
+        assert_eq!(
+            parse(&["power", "--irmc", "fixture.invalid", "--user", "tester"])
+                .unwrap()
+                .timeout(),
+            Duration::from_secs(10)
+        );
+        for args in [
+            &["--timeout-ms", "752", "bios"][..],
+            &["bios", "--timeout-ms", "752"],
+        ] {
+            assert_eq!(parse(args).unwrap().timeout(), Duration::from_millis(752));
+        }
+        for count in ["0", "9", "256"] {
+            assert!(parse(&["bios", "--sockets", count]).is_err());
+        }
+        for count in ["1", "2", "8"] {
+            assert!(parse(&["bios", "--sockets", count]).is_ok());
+        }
+    }
+
+    #[test]
+    fn fujitsu_rejects_ambiguous_or_unsupported_profile_arguments() {
+        for args in [
+            &["thermal", "--profile", "performance"][..],
+            &["bios", "--profile", "performance"],
+            &["bios", "--irmc", "test"],
+            &["bios", "--password-stdin"],
+            &["bios", "--sockets", "2", "--from", "-"],
+            &["bios", "--configure-policy"],
+            &["bios", "--from", "-", "--yes", "--profile", "performance"],
+            &["bios", "--from", "-", "--irmc", "test", "--user", "user"],
+            &["bios", "--from", "-", "--profile", "automatic", "--dry-run"],
+            &[
+                "power",
+                "--irmc",
+                "test",
+                "--user",
+                "user",
+                "--dry-run",
+                "--profile",
+                "performance",
+                "--yes",
+            ],
+            &[
+                "power",
+                "--from",
+                "-",
+                "--profile",
+                "balanced-energy",
+                "--dry-run",
+            ],
+            &["power", "--yes"],
+            &["power", "--dry-run"],
+            &["power", "--ca-cert", "file"],
+        ] {
+            assert!(
+                Cli::try_parse_from(
+                    ["ipmicfg", "fujitsu"]
+                        .into_iter()
+                        .chain(args.iter().copied())
+                )
+                .is_err(),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
     fn power_monitoring_is_separate_from_chassis_controls() {
         let parse = |args: &[&str]| {
             Cli::try_parse_from(["ipmicfg", "power"].into_iter().chain(args.iter().copied()))
@@ -983,8 +1164,8 @@ mod tests {
         let parse_host = |spec: &str| {
             ConnOpts {
                 host: Some(spec.to_string()),
-                device: "/dev/ipmi0".to_string(),
-                timeout_ms: 2000,
+                device: None,
+                timeout_ms: None,
             }
             .target()
         };

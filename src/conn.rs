@@ -37,7 +37,7 @@ pub enum Target {
 }
 
 impl Target {
-    /// Only the primary local device can be paired with host-side Dell data.
+    /// Only the primary local device can be paired with host-side data.
     pub fn is_primary_local(&self) -> bool {
         matches!(self, Self::Device(path) if path == "/dev/ipmi0" || path == "/dev/ipmi/0")
     }

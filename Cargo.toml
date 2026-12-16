@@ -27,11 +27,15 @@ assets = [
 ]
 
 [dependencies]
+base64 = "0.23"
 clap = { version = "4.5", features = ["derive"] }
 libc = "0.2"
 ipmi-rs = { git = "https://github.com/datdenkikniet/ipmi-rs.git" }
 rpassword = "7.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 time = { version = "0.3", features = ["parsing"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 
 [profile.release]
 strip = true

@@ -5,7 +5,7 @@ pub mod boot;
 mod cisco;
 pub mod cooling;
 pub mod dell;
-mod fujitsu;
+pub mod fujitsu;
 pub mod identify;
 pub mod inventory;
 pub mod lan;
@@ -16,7 +16,7 @@ pub mod sensors;
 pub mod status;
 pub mod user;
 
-use ipmi_rs::app::GetDeviceId;
+use ipmi_rs::app::{DeviceId, GetDeviceId};
 use ipmi_rs::connection::NetFn;
 
 use crate::conn::Conn;
@@ -79,6 +79,19 @@ pub fn bmc_manufacturer_id(conn: &mut Conn) -> Option<u32> {
         .map(|device| device.manufacturer_id)
 }
 
+/// iRMC S4 reports its running firmware in the auxiliary revision.
+pub fn firmware_version(device: &DeviceId) -> String {
+    if device.manufacturer_id == fujitsu::IRMC_IANA {
+        if let Some(rev) = device.aux_revision.and_then(fujitsu::revision) {
+            return rev;
+        }
+    }
+    format!(
+        "{}.{:02}",
+        device.major_fw_revision, device.minor_fw_revision
+    )
+}
+
 /// Map an IANA enterprise number to a vendor name (common server vendors).
 pub fn manufacturer_name(id: u32) -> Option<&'static str> {
     Some(match id {
@@ -91,7 +104,7 @@ pub fn manufacturer_name(id: u32) -> Option<&'static str> {
         DELL_IANA => "Dell",
         0x00005D => "ASUS",
         0x0000B0 => "Lenovo",
-        0x000137 => "Fujitsu",
+        0x000137 | fujitsu::IRMC_IANA => "Fujitsu",
         0x000157 => "Intel",
         0x0001AD => "Gigabyte",
         0x00019C => "Tyan",

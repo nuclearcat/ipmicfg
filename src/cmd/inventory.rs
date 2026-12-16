@@ -32,14 +32,7 @@ pub fn run(conn: &mut Conn, args: &InventoryArgs) -> Result<(), String> {
     ui::kv("Product ID", &format!("0x{:04X}", device.product_id), 18);
     ui::kv("Device ID", &format!("0x{:02X}", device.device_id), 18);
     ui::kv("Device revision", &device.device_revision.to_string(), 18);
-    ui::kv(
-        "Firmware",
-        &format!(
-            "{}.{:02}",
-            device.major_fw_revision, device.minor_fw_revision
-        ),
-        18,
-    );
+    ui::kv("Firmware", &cmd::firmware_version(&device), 18);
 
     let records = conn.collect_sdrs()?;
     let mut frus = vec![LocatedFru {

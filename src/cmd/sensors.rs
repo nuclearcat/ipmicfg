@@ -6,6 +6,7 @@ use ipmi_rs::connection::{Address, Channel, NetFn};
 use ipmi_rs::storage::sdr::event_reading_type_code::EventReadingTypeCodes;
 use ipmi_rs::storage::sdr::record::{
     FullSensorRecord, IdentifiableSensor, InstancedSensor, RecordContents, SensorKey,
+    SensorRecordCommon,
 };
 use ipmi_rs::storage::sdr::{EventData, SensorType};
 use ipmi_rs::storage::sel::{
@@ -22,7 +23,7 @@ const CMD_GET_SENSOR_THRESHOLDS: u8 = 0x27;
 
 pub fn run(conn: &mut Conn, args: &SensorsArgs) -> Result<(), String> {
     loop {
-        render(conn, args)?;
+        render_filtered(conn, args, |_| true)?;
         let Some(seconds) = args.watch else {
             return Ok(());
         };
@@ -36,16 +37,18 @@ pub fn run(conn: &mut Conn, args: &SensorsArgs) -> Result<(), String> {
     }
 }
 
-fn render(conn: &mut Conn, args: &SensorsArgs) -> Result<(), String> {
+pub(super) fn render_filtered(
+    conn: &mut Conn,
+    args: &SensorsArgs,
+    include: impl Fn(&SensorRecordCommon) -> bool,
+) -> Result<Counts, String> {
     let interactive = std::io::stderr().is_terminal();
     if interactive {
         eprintln!("Reading SDR repository...");
     }
-    let records = conn.collect_sdrs()?;
-    let sensor_count = records
-        .iter()
-        .filter(|record| is_readable_sensor_record(&record.contents))
-        .count();
+    let mut records = conn.collect_sdrs()?;
+    records.retain(|record| matches_sensor_record(&record.contents, &include));
+    let sensor_count = records.len();
     if interactive {
         eprintln!(
             "Reading {sensor_count} sensors (individual BMC timeouts may delay completion)..."
@@ -199,7 +202,7 @@ fn render(conn: &mut Conn, args: &SensorsArgs) -> Result<(), String> {
     println!();
     print_counts(counts);
     println!();
-    Ok(())
+    Ok(counts)
 }
 
 struct DiscreteSensor<'a> {
@@ -712,11 +715,12 @@ pub fn health_summary(conn: &mut Conn) -> Result<Counts, String> {
     Ok(counts)
 }
 
-fn is_readable_sensor_record(contents: &RecordContents) -> bool {
-    matches!(
-        contents,
-        RecordContents::FullSensor(_) | RecordContents::CompactSensor(_)
-    )
+fn matches_sensor_record(
+    contents: &RecordContents,
+    include: impl FnOnce(&SensorRecordCommon) -> bool,
+) -> bool {
+    // Only full and compact records supply data that can be polled.
+    contents.common_data().is_some_and(include)
 }
 
 fn print_counts(counts: Counts) {
@@ -958,6 +962,6 @@ mod tests {
             record.contents,
             RecordContents::EventOnlySensor(_)
         ));
-        assert!(!is_readable_sensor_record(&record.contents));
+        assert!(!matches_sensor_record(&record.contents, |_| true));
     }
 }

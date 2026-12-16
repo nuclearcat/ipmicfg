@@ -14,6 +14,8 @@ directly or over the network.
 | Monitoring | `power monitor` | Power draw, available energy counters, history and limits |
 | Monitoring | `dell thermal` / `dell power` / `dell bios` | Read local iDRAC8 settings or a saved RACADM report |
 | Configuration | `dell thermal --profile` / `dell bios --profile` | Preview or change a Dell thermal or BIOS system profile |
+| Monitoring | `fujitsu power` / `fujitsu thermal` / `fujitsu bios` | Read PRIMERGY power, cooling, firmware and CPU data |
+| Configuration | `fujitsu power --profile` / `fujitsu bios --profile` | Preview or submit iRMC S4 power and BIOS energy policies through eLCM |
 | Monitoring | `cooling` | Dell PCIe cooling policy, local NIC slots and optional Lifecycle Log evidence |
 | Configuration | `cooling pcie-response` | Read, preview or change Dell's chassis-wide third-party PCIe cooling response |
 | Monitoring | `sel` | Read, summarize and clear the System Event Log |
@@ -77,7 +79,7 @@ Global options:
 ```
 -H, --host <USER:PASS@HOST[:PORT]>  Remote BMC over LAN
 -d, --device <PATH>                 Local device (default /dev/ipmi0)
-    --timeout-ms <MS>               Response timeout (default 2000)
+    --timeout-ms <MS>               Response timeout (2000, or 10000 for fujitsu bios and HTTPS)
     --no-color                      Disable colored output
 ```
 
@@ -114,6 +116,11 @@ racadm lclog view -b PCI | ipmicfg cooling --lclog -
 ipmicfg cooling --lclog /path/to/racadm-pci.txt
 ipmicfg cooling pcie-response status
 ipmicfg cooling pcie-response disable --dry-run
+
+# Fujitsu PRIMERGY, read-only
+ipmicfg fujitsu power
+ipmicfg fujitsu thermal --thresholds
+ipmicfg fujitsu bios
 
 # System Event Log
 ipmicfg sel                        # list
@@ -272,6 +279,97 @@ iDRAC and read the profile after the reboot.
 **Neither command reboots the server.** Plan a restart separately to
 activate the selected profile. If a request times out, inspect the current
 and pending values and the iDRAC job queue before retrying.
+
+## Fujitsu PRIMERGY and iRMC S4
+
+`fujitsu` (alias `irmc`) checks the controller manufacturer ID before
+reading the hardware. These reports work over local IPMI or `-H` and
+require no Fujitsu utilities. The local reports were tested on a
+PRIMERGY RX2540 M1 with iRMC S4 firmware 9.62F.
+
+| Command | Report |
+| --- | --- |
+| `ipmicfg fujitsu power` | DCMI current draw, history and limit, plus individual watt readings and PSU redundancy |
+| `ipmicfg fujitsu thermal --thresholds` | Temperatures, fans, fan power and available thresholds. Omit `--thresholds` for shorter output. |
+| `ipmicfg fujitsu bios` | Running iRMC revision, both firmware banks and per-socket specifications from POST. The primary local device also shows the model and BIOS version from Linux DMI. |
+
+The controller measures system, total, component, and PSU power at
+different points and times. Do not add these rows together. CPU TDP is
+a design rating. Check `fujitsu power` for measured CPU watts.
+
+The [iRMC S4 interface guide, §2.3](https://www.manualzz.com/doc/62120247/fujitsu-out-of-band-management-and-irmc-user-guide)
+describes the CPU (F1 15) and firmware bank (F5 12) requests.
+`--sockets N` queries the first 1 to 8 sockets, defaulting to two.
+Firmware bank reads can take several seconds. Use `--timeout-ms` to
+override the 10-second per-request BIOS default.
+
+### Inspecting a saved configuration
+
+Use `--from FILE` or `--from -` for offline input up to 1 MiB.
+An [IPMIVIEW.SCD export](https://support.ts.fujitsu.com/prim_supportcd/SVSSoftware/software/RemoteView/IPMI_Tools/W2K22/ipmiview/IPMIVIEW.txt)
+from IPMIVIEW64 `-SCD` or `-SCDS` can show the iRMC power mode, eLCM
+license and SD card state. Profile previews use an eLCM JSON snapshot.
+Treat both kinds of export as sensitive.
+
+```sh
+ipmicfg fujitsu power --from IPMIVIEW.SCD
+ipmicfg fujitsu bios --from SystemConfig.json
+
+# Offline examples using the synthetic profile in this repository
+ipmicfg fujitsu power --from tests/fixtures/fujitsu-system-config.json --profile performance --dry-run
+ipmicfg fujitsu bios --from tests/fixtures/fujitsu-system-config.json --profile performance --dry-run
+```
+
+### Changing a power or BIOS profile
+
+The [Fujitsu Server Profile Specification, §§14.4 and 15.18](https://manualzz.com/doc/62120224/fujitsu-out-of-band-management-and-irmc-manual)
+defines two independent settings. Supported choices depend on hardware and firmware.
+
+| Command | Setting | Choices |
+| --- | --- | --- |
+| `fujitsu power` | iRMC Power Control Mode | `performance` (BestPerformance), `minimum-power`, `automatic`, `low-noise`, `disabled` |
+| `fujitsu bios` | BIOS Energy Performance | `performance` (OptimizedPerformance), `balanced-performance`, `balanced-energy`, `energy-efficient` |
+
+**Profile submission was tested in simulation only.** It uses the
+[iRMC HTTPS Profile Management API, §3.7](https://manualzz.com/doc/62120218/fujitsu-out-of-band-management-and-irmc-manual).
+Use an iRMC S4 with eLCM access, a mounted SD card and a **fresh**
+`Server/SystemConfig` JSON snapshot in its profile store. A stored
+profile can be stale. Obtain or refresh it separately through eLCM.
+ipmicfg reads `/rest/v1/Oem/eLCM/ProfileManagement/SystemConfig` and
+does not start an inventory job or replace a stored profile.
+
+Provide the management controller's address with `--irmc` and the
+account with `--user`. Keep `-H` and `--device` for IPMI reports.
+HTTPS checks the certificate and hostname. For a private CA add
+`--ca-cert /path/to/ca.pem`. The password is prompted for separately.
+
+```sh
+ipmicfg fujitsu power --irmc irmc.example.org --user operator
+ipmicfg fujitsu power --irmc irmc.example.org --user operator --profile performance --dry-run
+ipmicfg fujitsu bios --irmc irmc.example.org --user operator --profile performance --dry-run
+```
+
+Review the proposed fields. HTTPS previews only issue GET requests.
+Remove `--dry-run` to submit after confirmation. `--yes` skips the prompt.
+With `--password-stdin`, a proposed change needs `--dry-run` or `--yes`.
+Files cannot submit changes.
+
+- **Power** can change immediately. The command refuses to replace a
+  stored schedule or power limit. Low noise is an iRMC power mode.
+  `fujitsu thermal` only reads sensors.
+- **BIOS** requires Custom power technology and an enabled OS energy
+  override. Use `--configure-policy` with the profile to explicitly
+  include missing prerequisites. Check the
+  [D3289 BIOS guide, pp. 24–26](https://device.report/m/ac5f7a5d4226bc0f54558cbbf15ee6b271d921ea664d828b100cc1143de2b424).
+  Confirm that permanent BIOS configuration storage is already active
+  on the server. ipmicfg requires the corresponding flag in the snapshot
+  and requests `inhibit_reboot` so activation waits for a manual reboot.
+
+ipmicfg checks the iRMC S4 response and schema versions, rereads the
+snapshot before submitting, then follows the returned job ID. A completed
+job does not refresh the snapshot. Verify the result using a fresh export
+after activation. If the response is lost or the job is still pending,
+inspect the iRMC job status before retrying.
 
 ## Checking Dell PCIe cooling
 

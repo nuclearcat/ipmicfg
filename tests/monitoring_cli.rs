@@ -70,3 +70,151 @@ fn oversized_saved_reports_are_rejected_before_display() {
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8(output.stderr).unwrap().contains("64 KiB"));
 }
+
+#[test]
+fn fujitsu_previews_work_offline_without_replaying_other_settings() {
+    let data = include_bytes!("fixtures/fujitsu-system-config.json");
+    for (group, expected, unrelated) in [
+        ("bios", "OptimizedPerformance", "PowerSetting"),
+        ("power", "BestPerformance", "CpuConfig"),
+    ] {
+        let out = run(
+            &[
+                "irmc",
+                group,
+                "--from",
+                "-",
+                "--profile",
+                "performance",
+                "--dry-run",
+            ],
+            data,
+        );
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains(expected) && text.contains("No change submitted"));
+        assert!(
+            !text.contains(unrelated)
+                && !text.contains("TurboModeEnabled")
+                && !text.contains("MonitoringEnabled")
+        );
+        assert!(out.stderr.is_empty());
+    }
+}
+
+#[test]
+fn fujitsu_ipmiview_only_shows_the_power_mode_and_elcm_prerequisites() {
+    let input =
+        b"\xef\xbb\xbf[IPMI]\r\nManufacturerID=0x02880\r\nPowerControlMode=LowNoiseMode\r\n\
+        LicenseStatuseLCM=PermanentLicense\r\nSDCardStatus=Present_Mounted\r\nDNSName=private\r\n\
+        [Other]\r\nPowerControlMode=Disabled\n";
+    let out = run(&["fujitsu", "power", "--from", "-"], input);
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("LowNoise") && text.contains("Mounted") && text.contains("Permanent"));
+    assert!(!text.contains("private") && !text.contains("Disabled"));
+    for args in [
+        &["fujitsu", "bios", "--from", "-"][..],
+        &[
+            "fujitsu",
+            "power",
+            "--from",
+            "-",
+            "--profile",
+            "performance",
+            "--dry-run",
+        ],
+    ] {
+        assert!(!run(args, input).status.success());
+    }
+    for bad in [
+        "ManufacturerID=674\nPowerControlMode=Automatic",
+        "ManufacturerID=10368\nPowerControlMode=Disabled\nPowerControlMode=Automatic",
+        "ManufacturerID=10368\nPowerControlMode=bad\x1b[31m",
+    ] {
+        let out = run(
+            &["fujitsu", "power", "--from", "-"],
+            format!("[IPMI]\n{bad}").as_bytes(),
+        );
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        assert!(!out.stderr.contains(&0x1b));
+    }
+}
+
+#[test]
+fn fujitsu_source_conflicts_fail_before_login_or_file_access() {
+    let host = "example:fixture@127.0.0.1";
+    for args in [
+        &["-H", host, "fujitsu", "bios", "--from", "missing.json"][..],
+        &[
+            "-d",
+            "/dev/ipmi0",
+            "fujitsu",
+            "power",
+            "--from",
+            "missing.json",
+        ],
+        &[
+            "fujitsu",
+            "bios",
+            "--irmc",
+            "example.invalid",
+            "--user",
+            "mock",
+            "-H",
+            host,
+        ],
+        &[
+            "fujitsu",
+            "power",
+            "--from",
+            "missing.json",
+            "-d",
+            "/dev/ipmi1",
+        ],
+        &[
+            "fujitsu",
+            "bios",
+            "--from",
+            "missing.json",
+            "--profile",
+            "performance",
+        ],
+        &[
+            "fujitsu",
+            "bios",
+            "--irmc",
+            "example.invalid",
+            "--user",
+            "mock",
+            "--password-stdin",
+            "--profile",
+            "performance",
+        ],
+    ] {
+        let out = run(args, &[]);
+        assert!(!out.status.success());
+        let msg = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            msg.contains("omit --host") || msg.contains("--dry-run"),
+            "{msg}"
+        );
+        assert!(!msg.contains("missing.json") && !msg.contains("fixture"));
+    }
+}
+
+#[test]
+fn fujitsu_rejects_oversized_and_malformed_profiles_without_printing_them() {
+    for bad in [
+        vec![b'x'; 1024 * 1024 + 1],
+        br#"{"Server":{"@Version":"fixture","#.to_vec(),
+    ] {
+        let out = run(&["fujitsu", "bios", "--from", "-"], &bad);
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        let msg = String::from_utf8(out.stderr).unwrap();
+        assert!(msg.contains("1 MiB") || msg.contains("invalid eLCM"));
+        assert!(!msg.contains("fixture"));
+    }
+}

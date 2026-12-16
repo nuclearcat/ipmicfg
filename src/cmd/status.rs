@@ -45,14 +45,7 @@ pub fn run(conn: &mut Conn) -> Result<(), String> {
                 .unwrap_or_else(|| format!("0x{:06X}", device.manufacturer_id));
             ui::kv("Manufacturer", &vendor, 22);
             ui::kv("Product ID", &format!("0x{:04X}", device.product_id), 22);
-            ui::kv(
-                "BMC firmware",
-                &format!(
-                    "{}.{:02}",
-                    device.major_fw_revision, device.minor_fw_revision
-                ),
-                22,
-            );
+            ui::kv("BMC firmware", &cmd::firmware_version(&device), 22);
             ui::kv(
                 "IPMI version",
                 &format!("{}.{}", device.major_version, device.minor_version),
