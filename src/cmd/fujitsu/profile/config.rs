@@ -1,12 +1,13 @@
-//! Fujitsu Server Profile Specification §§14.4 and 15.18. Only deserialize
+//! Fujitsu Server Profile Specification §§14.4, 14.7 and 15.18. Only deserialize
 //! the relevant fields. Server profiles can contain accounts and passwords.
 //! Never echo a stored document or use it as the body of a set request.
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::Selection;
+use crate::cli::bios::{Edit, Field, Query, Section, FUJITSU};
 use crate::cli::{IrmcBiosProfile, IrmcPowerProfile};
-use crate::ui;
+use crate::ui::{self, Align, Cell, Table};
 
 #[derive(Deserialize, PartialEq)]
 pub(super) struct Profile {
@@ -35,6 +36,8 @@ struct Bios {
     version: String,
     #[serde(rename = "CpuConfig")]
     cpu: Option<Cpu>,
+    #[serde(rename = "MemoryConfig")]
+    memory: Option<Memory>,
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -43,6 +46,29 @@ struct Cpu {
     power_technology: Option<String>,
     os_energy_performance_override_enabled: Option<bool>,
     energy_performance_mode: Option<String>,
+    hyper_threading_enabled: Option<bool>,
+    vt_enabled: Option<bool>,
+    vtd_enabled: Option<bool>,
+    hardware_prefetcher_enabled: Option<bool>,
+    adjacent_cache_line_prefetch_enabled: Option<bool>,
+    dcu_streamer_prefetch_enabled: Option<bool>,
+    dcu_ip_prefetch_enabled: Option<bool>,
+    active_processor_cores: Option<String>,
+    qpi_link_speed: Option<String>,
+    turbo_mode_enabled: Option<bool>,
+    enhanced_speed_step_enabled: Option<bool>,
+    utilization_profile: Option<String>,
+    c1_e_support_enabled: Option<bool>,
+    c3_report_enabled: Option<bool>,
+    c6_report_enabled: Option<bool>,
+    c_state_limit: Option<String>,
+}
+
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+struct Memory {
+    numa_enabled: Option<bool>,
+    ddr_performance: Option<String>,
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -104,6 +130,123 @@ fn version(s: &str, max_minor: u8) -> Result<&str, String> {
     }
 }
 
+impl Bios {
+    // Only typed values are read. An unrelated property, a string standing
+    // in for a boolean or an unknown mode must never become a proposed edit.
+    fn raw(&self, field: &Field) -> Option<&str> {
+        let enabled = |b: bool| if b { "true" } else { "false" };
+        match field.section {
+            Section::CpuConfig => {
+                let cpu = self.cpu.as_ref()?;
+                match field.key {
+                    "HyperThreadingEnabled" => cpu.hyper_threading_enabled.map(enabled),
+                    "VtEnabled" => cpu.vt_enabled.map(enabled),
+                    "VtdEnabled" => cpu.vtd_enabled.map(enabled),
+                    "HardwarePrefetcherEnabled" => cpu.hardware_prefetcher_enabled.map(enabled),
+                    "AdjacentCacheLinePrefetchEnabled" => {
+                        cpu.adjacent_cache_line_prefetch_enabled.map(enabled)
+                    }
+                    "DcuStreamerPrefetchEnabled" => cpu.dcu_streamer_prefetch_enabled.map(enabled),
+                    "DcuIpPrefetchEnabled" => cpu.dcu_ip_prefetch_enabled.map(enabled),
+                    "ActiveProcessorCores" => cpu.active_processor_cores.as_deref(),
+                    "QpiLinkSpeed" => cpu.qpi_link_speed.as_deref(),
+                    "PowerTechnology" => cpu.power_technology.as_deref(),
+                    "OsEnergyPerformanceOverrideEnabled" => {
+                        cpu.os_energy_performance_override_enabled.map(enabled)
+                    }
+                    "TurboModeEnabled" => cpu.turbo_mode_enabled.map(enabled),
+                    "EnhancedSpeedStepEnabled" => cpu.enhanced_speed_step_enabled.map(enabled),
+                    "UtilizationProfile" => cpu.utilization_profile.as_deref(),
+                    "C1ESupportEnabled" => cpu.c1_e_support_enabled.map(enabled),
+                    "C3ReportEnabled" => cpu.c3_report_enabled.map(enabled),
+                    "C6ReportEnabled" => cpu.c6_report_enabled.map(enabled),
+                    "CStateLimit" => cpu.c_state_limit.as_deref(),
+                    _ => None,
+                }
+            }
+            Section::MemoryConfig => {
+                let mem = self.memory.as_ref()?;
+                match field.key {
+                    "NumaEnabled" => mem.numa_enabled.map(enabled),
+                    "DdrPerformance" => mem.ddr_performance.as_deref(),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn custom(&self) -> bool {
+        self.cpu
+            .as_ref()
+            .and_then(|cpu| cpu.power_technology.as_deref())
+            == Some("Custom")
+    }
+
+    fn inspect(&self, query: Query) -> Result<(), String> {
+        let mut table = Table::new(&["NAME", "SNAPSHOT", "NOTES"], &[Align::Left; 3]);
+        for field in FUJITSU.fields.iter().filter(|f| query.includes(f)) {
+            let Some(value) = self.raw(field) else {
+                continue;
+            };
+            let label = field
+                .decode(value)
+                .map(Edit::label)
+                .unwrap_or("unsupported");
+            let note = if field.custom && !self.custom() {
+                "needs Custom"
+            } else {
+                ""
+            };
+            table.row(vec![
+                Cell::new(field.name),
+                Cell::new(label),
+                Cell::new(note),
+            ]);
+        }
+        if table.is_empty() {
+            return Err("the requested BIOS settings are absent from the eLCM snapshot".into());
+        }
+        table.print();
+        if let Query::One(field) = query {
+            ui::kv("eLCM field", &field.path(), 14);
+            ui::kv("Values", &field.allowed(), 14);
+        }
+        Ok(())
+    }
+
+    fn setting(&self, edit: Edit) -> Result<Option<Value>, String> {
+        let field = edit.field();
+        let raw = self
+            .raw(field)
+            .ok_or_else(|| format!("{} is absent from the eLCM snapshot", field.path()))?;
+        let current = field.decode(raw)?;
+        ui::kv("eLCM field", &field.path(), 26);
+        ui::kv("Snapshot value", current.label(), 26);
+        ui::kv("Requested", edit.label(), 26);
+        if current == edit {
+            return Ok(None);
+        }
+        if field.custom && !self.custom() {
+            return Err("this setting requires Custom power technology. Set power-technology=Custom separately and refresh the snapshot after a manual reboot.".into());
+        }
+        if let Some(note) = edit.impact() {
+            println!("  {note}");
+        }
+        let value = match edit.token() {
+            "true" => Value::Bool(true),
+            "false" => Value::Bool(false),
+            token => Value::String(token.to_owned()),
+        };
+        Ok(Some(json!({
+            "BiosConfig": {
+                "@Version": self.version, "@Processing": "execute",
+                (field.section.path()): { (field.key): value }
+            }
+        })))
+    }
+}
+
 impl Profile {
     pub(super) fn parse(bytes: &[u8]) -> Result<Self, String> {
         // Avoid including any untrusted contents in diagnostics.
@@ -142,6 +285,13 @@ impl Profile {
             .permanent_bios_config_storage_enabled
     }
 
+    fn require_deferred_bios(&self) -> Result<(), String> {
+        if self.storage() != Some(true) || version(&self.irmc()?.version, 5)? < "1.02" {
+            return Err("cannot defer the reboot without confirmed permanent BIOS storage. Supply a SystemConfig profile with ServerManagement.PermanentBiosConfigStorageEnabled set to true.".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn check_versions(
         &self,
         advertised: &Self,
@@ -160,6 +310,21 @@ impl Profile {
     pub(super) fn plan(&self, selection: Selection) -> Result<Option<Value>, String> {
         let server = version(&self.server.version, 1)?;
         let settings = match selection {
+            Selection::Inspect(query) => {
+                let bios = self.bios()?;
+                version(&bios.version, 4)?;
+                bios.inspect(query)?;
+                return Ok(None);
+            }
+            Selection::SetBios(edit) => {
+                let bios = self.bios()?;
+                version(&bios.version, 4)?;
+                let Some(change) = bios.setting(edit)? else {
+                    return Ok(None);
+                };
+                self.require_deferred_bios()?;
+                change
+            }
             Selection::Power(requested) => {
                 let config = self.irmc()?;
                 let ver = version(&config.version, 5)?;
@@ -231,9 +396,7 @@ impl Profile {
                 if prerequisites && mode == Some(profile.mode()) {
                     return Ok(None);
                 }
-                if self.storage() != Some(true) || version(&self.irmc()?.version, 5)? < "1.02" {
-                    return Err("cannot defer the reboot without confirmed permanent BIOS storage. Supply a SystemConfig profile with ServerManagement.PermanentBiosConfigStorageEnabled set to true.".into());
-                }
+                self.require_deferred_bios()?;
                 let mut changes = json!({"EnergyPerformanceMode":profile.mode()});
                 if configure && technology != Some("Custom") {
                     changes["PowerTechnology"] = json!("Custom");

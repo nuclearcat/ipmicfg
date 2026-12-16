@@ -15,10 +15,29 @@
       "BiosConfig": {
         "@Version": "1.03",
         "CpuConfig": {
+          "HyperThreadingEnabled": true,
+          "VtEnabled": true,
+          "VtdEnabled": true,
+          "HardwarePrefetcherEnabled": true,
+          "AdjacentCacheLinePrefetchEnabled": true,
+          "DcuStreamerPrefetchEnabled": true,
+          "DcuIpPrefetchEnabled": true,
+          "ActiveProcessorCores": "All",
+          "QpiLinkSpeed": "Auto",
           "PowerTechnology": "Custom",
           "OsEnergyPerformanceOverrideEnabled": true,
           "EnergyPerformanceMode": "BalancedPerformance",
-          "TurboModeEnabled": true
+          "EnhancedSpeedStepEnabled": true,
+          "TurboModeEnabled": true,
+          "UtilizationProfile": "Even",
+          "C1ESupportEnabled": true,
+          "C3ReportEnabled": false,
+          "C6ReportEnabled": true,
+          "CStateLimit": "C6(Retention)"
+        },
+        "MemoryConfig": {
+          "NumaEnabled": true,
+          "DdrPerformance": "PerformanceOptimized"
         }
       }
     }

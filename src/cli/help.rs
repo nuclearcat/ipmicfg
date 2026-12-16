@@ -1,5 +1,5 @@
 //! Task-oriented help and offline BIOS references. Examples never submit changes.
-use super::{BiosAction, Command, DellArgs, FujitsuArgs};
+use super::{bios, BiosAction, Command, DellArgs, FujitsuArgs};
 
 // Keep the common invocation, profile choices and activation rules together
 // on a short terminal. Tests check the guides against clap's actual arguments.
@@ -23,17 +23,17 @@ IPMI only  -d, --device PATH (default /dev/ipmi0) or -H, --host USER:PASS@HOST"
 }
 
 pub(super) const FUJITSU_BIOS: &str = fujitsu_guide!(
-    r"Examples
+    "Examples
   ipmicfg fujitsu bios         # IPMI, --sockets N (1-8, default 2)
-  ipmicfg fujitsu bios list    # offline BIOS reference
-  ipmicfg fujitsu bios --from SystemConfig.json
-  ipmicfg fujitsu bios --irmc bmc.example.org --user ops \
-      --profile performance --dry-run
+  ipmicfg fujitsu bios list    # offline names and values
+  ipmicfg fujitsu bios --from SystemConfig.json --set turbo=off --dry-run
+  ipmicfg fujitsu bios --irmc bmc.example.org --user ops --get all
 
-BIOS energy profile
+BIOS settings (read one with --get NAME)
+  --set NAME=VALUE    Stage one setting from bios list.
   --profile MODE      performance, balanced-performance,
                       balanced-energy, energy-efficient
-  --configure-policy  Set Power Technology to Custom and enable OS override.
+  --configure-policy  With --profile, set Custom and enable the OS override.
   --dry-run           Preview only. Omit to stage via iRMC for a manual reboot.
   --yes               Skip confirmation."
 );
@@ -86,15 +86,16 @@ Input
 
 pub(super) const DELL_BIOS: &str = dell_guide!(
     "Examples
-  ipmicfg dell bios                             # local iDRAC8 settings
-  ipmicfg dell bios list                        # offline BIOS reference
-  ipmicfg dell bios --from bios.txt
-  ipmicfg dell bios --profile performance --dry-run
+  ipmicfg dell bios                             # local system profile
+  ipmicfg dell bios list                        # offline names and values
+  ipmicfg dell bios --get all                   # or --get turbo
+  ipmicfg dell bios --set hyper-threading=on --dry-run
   ipmicfg dell bios --profile performance --queue --dry-run
 
-BIOS system profile
+BIOS changes (choose --set or --profile)
+  --set NAME=VALUE    Stage one setting from bios list.
   --profile MODE      performance, dapc, os, dense, custom
-  --dry-run           Preview the change without staging it.
+  --dry-run           Preview only. Required for --set with --from.
   --queue             Queue ALL pending BIOS changes for the next reboot.
   --yes               Skip confirmation.
   Omit --dry-run to stage. Activation needs a BIOS job and a manual reboot."
@@ -131,20 +132,13 @@ System profiles ipmicfg can stage with --profile MODE
   os                Performance per watt under OS control
   dense             Dense configuration, where supported
   custom            Custom settings in BIOS setup
-  A profile can change several settings at once. Use --dry-run to preview.
+  A profile can change several settings at once. Use --dry-run to preview.";
 
-Other performance settings in BIOS setup
-  CPU power         C1E, C-states, CPU power management, energy policy,
-                    collaborative CPU control and Monitor/Mwait
-  Turbo Boost       Turbo mode, energy efficient turbo, turbo core count
-  Processor         Logical processors (Hyper-Threading), active cores,
-                    virtualization, QPI speed and uncore frequency
-  Prefetching       Hardware, adjacent cache lines, DCU streamer and DCU IP
-  Memory            Frequency, patrol scrub and refresh rate
-  ipmicfg cannot change these individually. Dell requires the Custom
-  profile to edit individual system profile settings in BIOS setup.
-
-Run ipmicfg dell bios for values reported by the local iDRAC.";
+const DELL_NOTES: &str = "* Requires an active Custom system profile. No automatic profile change.
+  Use --get all for current and pending values. CPU limits vary by model.
+  QPI speed and workload presets cannot be changed with --set.
+  Preview with ipmicfg dell bios --set hyper-threading=on --dry-run
+  --queue includes ALL pending BIOS changes. Reboot manually to apply.";
 
 // Fujitsu D3289 BIOS Setup Utility, pp. 22–31 and Server Profile Spec §14.4.
 const FUJITSU_SETTINGS: &str = "Fujitsu PRIMERGY RX2540 M1 / iRMC S4 BIOS reference
@@ -156,30 +150,28 @@ Energy profiles ipmicfg can stage with --profile MODE via iRMC eLCM
   balanced-energy        BalancedEnergy
   energy-efficient       EnergyEfficient
   --configure-policy also sets Power Technology to Custom and enables
-  Override OS Energy Performance when needed.
+  Override OS Energy Performance when needed.";
 
-Other performance settings in BIOS setup
-  CPU power         Turbo Mode, SpeedStep, utilization profile, C1E,
-                    C3/C6 reporting and package C-state limit
-  Processor         Hyper-Threading, active cores, VT-x and VT-d
-  Prefetching       Hardware, adjacent cache lines, DCU streamer and DCU IP
-  Interconnect      QPI speed, uncore frequency, Cluster-on-Die, early snoop
-  Memory            NUMA, DDR performance and patrol scrub
-  ipmicfg cannot change these individually.
-
-Run ipmicfg fujitsu bios help for examples of reading an eLCM snapshot.";
+const FUJITSU_NOTES: &str =
+    "* Requires Custom power technology. A snapshot can differ from live BIOS.
+  Only fields present in a fresh eLCM snapshot can be changed.
+  Preview with ipmicfg fujitsu bios --from bios.json --set turbo=off --dry-run
+  Use --irmc HOST --user NAME to stage. Reboot manually to apply.
+  BIOS setup also has patrol scrub, uncore frequency, early snoop and
+  Cluster-on-Die.
+  ipmicfg has no individual writes for those settings.";
 
 impl Command {
-    pub fn bios_reference(&self) -> Option<&'static str> {
+    pub fn bios_reference(&self) -> Option<String> {
         match self {
             Self::Dell(DellArgs::Bios {
                 action: Some(BiosAction::List),
                 ..
-            }) => Some(DELL_SETTINGS),
+            }) => Some(bios::DELL.reference(DELL_SETTINGS, DELL_NOTES)),
             Self::Fujitsu(FujitsuArgs::Bios {
                 action: Some(BiosAction::List),
                 ..
-            }) => Some(FUJITSU_SETTINGS),
+            }) => Some(bios::FUJITSU.reference(FUJITSU_SETTINGS, FUJITSU_NOTES)),
             _ => None,
         }
     }

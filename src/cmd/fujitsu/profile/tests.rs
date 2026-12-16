@@ -349,3 +349,241 @@ fn ambiguous_job_results_are_never_retried_as_writes() {
         assert!(polls == 1 || polls == MAX_POLLS);
     }
 }
+
+fn setting(arg: &str) -> Selection {
+    Selection::SetBios(crate::cli::bios::FUJITSU.edit(arg).unwrap())
+}
+
+#[test]
+fn individual_bios_settings_submit_only_one_typed_field_with_deferred_activation() {
+    let changes = [
+        ("hyper-threading=off", "HyperThreadingEnabled", json!(false)),
+        ("virtualization=off", "VtEnabled", json!(false)),
+        ("vt-d=off", "VtdEnabled", json!(false)),
+        (
+            "hardware-prefetch=off",
+            "HardwarePrefetcherEnabled",
+            json!(false),
+        ),
+        (
+            "adjacent-prefetch=off",
+            "AdjacentCacheLinePrefetchEnabled",
+            json!(false),
+        ),
+        (
+            "dcu-streamer=off",
+            "DcuStreamerPrefetchEnabled",
+            json!(false),
+        ),
+        ("dcu-ip=off", "DcuIpPrefetchEnabled", json!(false)),
+        ("active-cores=6", "ActiveProcessorCores", json!("6")),
+        ("qpi-speed=8.0gts", "QpiLinkSpeed", json!("8.0GTs")),
+        (
+            "power-technology=EnergyEfficient",
+            "PowerTechnology",
+            json!("EnergyEfficient"),
+        ),
+        ("turbo=off", "TurboModeEnabled", json!(false)),
+        ("speedstep=off", "EnhancedSpeedStepEnabled", json!(false)),
+        (
+            "os-energy-override=off",
+            "OsEnergyPerformanceOverrideEnabled",
+            json!(false),
+        ),
+        (
+            "utilization=unbalanced",
+            "UtilizationProfile",
+            json!("Unbalanced"),
+        ),
+        ("c1e=off", "C1ESupportEnabled", json!(false)),
+        ("c3-report=on", "C3ReportEnabled", json!(true)),
+        ("c6-report=off", "C6ReportEnabled", json!(false)),
+        ("c-state-limit=c0", "CStateLimit", json!("C0")),
+        ("numa=off", "NumaEnabled", json!(false)),
+        (
+            "ddr-performance=energyoptimized",
+            "DdrPerformance",
+            json!("EnergyOptimized"),
+        ),
+    ];
+    assert_eq!(changes.len(), crate::cli::bios::FUJITSU.fields.len());
+    for (input, key, next) in changes {
+        let section = match key {
+            "NumaEnabled" | "DdrPerformance" => "MemoryConfig",
+            _ => "CpuConfig",
+        };
+        let mut steps = vec![];
+        let mut confirmed = false;
+        execute(
+            setting(input),
+            &options(),
+            |req| {
+                steps.push(req.path());
+                Ok(match req {
+                    Request::Stored => SAMPLE.to_vec(),
+                    Request::Version => VERSIONS.to_vec(),
+                    Request::Set { bios, payload } => {
+                        assert!(bios);
+                        assert_eq!(
+                            payload,
+                            &json!({"Server":{"@Version":"1.01",
+                            "SystemConfig":{"BiosConfig":{"@Version":"1.03",
+                            "@Processing":"execute", (section):{(key):next}}}}}),
+                            "{input}"
+                        );
+                        session(24, "running")
+                    }
+                    Request::Status(24) => session(24, "terminated regularly"),
+                    _ => panic!("unexpected session"),
+                })
+            },
+            |_| {
+                confirmed = true;
+                true
+            },
+            || (),
+        )
+        .unwrap();
+        assert!(confirmed);
+        assert_eq!(
+            steps,
+            [
+                "/rest/v1/Oem/eLCM/ProfileManagement/SystemConfig",
+                "/rest/v1/Oem/eLCM/ProfileManagement/version",
+                "/rest/v1/Oem/eLCM/ProfileManagement/SystemConfig",
+                "/rest/v1/Oem/eLCM/ProfileManagement/set?inhibit_reboot",
+                "/sessionInformation/24/status",
+            ]
+        );
+    }
+}
+
+#[test]
+fn individual_setting_reads_and_previews_do_not_post() {
+    use crate::cli::bios::FUJITSU;
+    for (selection, dry_run, cancel) in [
+        (
+            Selection::Inspect(FUJITSU.query("all").unwrap()),
+            false,
+            false,
+        ),
+        (
+            Selection::Inspect(FUJITSU.query("turbo").unwrap()),
+            false,
+            false,
+        ),
+        (setting("turbo=on"), false, false),
+        (setting("c-state-limit=c6-retention"), false, false),
+        (setting("turbo=off"), true, false),
+        (setting("numa=off"), false, true),
+    ] {
+        let mut gets = 0;
+        let mut asked = false;
+        let result = execute(
+            selection,
+            &FujitsuProfileOptions {
+                dry_run,
+                ..options()
+            },
+            |request| {
+                gets += 1;
+                match request {
+                    Request::Stored => Ok(SAMPLE.to_vec()),
+                    Request::Version if dry_run => Ok(VERSIONS.to_vec()),
+                    _ => panic!("unexpected request"),
+                }
+            },
+            |_| {
+                asked = true;
+                false
+            },
+            || panic!("unexpected polling"),
+        );
+        assert_eq!(result.is_err(), cancel);
+        assert_eq!(asked, cancel);
+        assert_eq!(gets, if dry_run { 2 } else { 1 });
+    }
+}
+
+#[test]
+fn individual_setting_writes_require_confirmed_fields_storage_and_policy() {
+    for (key, value) in [
+        ("/BiosConfig/CpuConfig/TurboModeEnabled", Value::Null),
+        ("/BiosConfig/CpuConfig/TurboModeEnabled", json!("true")),
+        (
+            "/BiosConfig/CpuConfig/PowerTechnology",
+            json!("EnergyEfficient"),
+        ),
+        ("/BiosConfig/CpuConfig/PowerTechnology", Value::Null),
+        (
+            "/IrmcConfig/ServerManagement/PermanentBiosConfigStorageEnabled",
+            json!(false),
+        ),
+        ("/IrmcConfig/@Version", json!("1.01")),
+        ("/BiosConfig/@Version", json!("1.05")),
+    ] {
+        let sample = changed(key, value);
+        let result = execute(
+            setting("turbo=off"),
+            &options(),
+            |request| {
+                assert!(matches!(request, Request::Stored));
+                Ok(sample.clone())
+            },
+            |_| panic!("unexpected confirmation"),
+            || panic!("unexpected polling"),
+        );
+        assert!(result.is_err(), "{key}");
+    }
+    let other = Profile::parse(&changed(
+        "/BiosConfig/CpuConfig/PowerTechnology",
+        json!("EnergyEfficient"),
+    ))
+    .unwrap();
+    let change = other
+        .plan(setting("power-technology=custom"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        change["Server"]["SystemConfig"]["BiosConfig"]["CpuConfig"],
+        json!({"PowerTechnology":"Custom"})
+    );
+    assert!(other.plan(setting("numa=off")).unwrap().is_some());
+    let unknown = Profile::parse(&changed(
+        "/BiosConfig/MemoryConfig/DdrPerformance",
+        json!("other"),
+    ))
+    .unwrap();
+    assert!(unknown
+        .plan(setting("ddr-performance=EnergyOptimized"))
+        .is_err());
+}
+
+#[test]
+fn changed_individual_settings_during_review_abort_before_submission() {
+    for path in [
+        "/BiosConfig/CpuConfig/TurboModeEnabled",
+        "/BiosConfig/MemoryConfig/NumaEnabled",
+    ] {
+        let mut first = true;
+        let err = execute(
+            setting("turbo=off"),
+            &options(),
+            |request| {
+                Ok(match request {
+                    Request::Stored if first => {
+                        first = false;
+                        SAMPLE.to_vec()
+                    }
+                    Request::Stored => changed(path, json!(false)),
+                    Request::Version => VERSIONS.to_vec(),
+                    _ => panic!("write after concurrent change"),
+                })
+            },
+            |_| true,
+            || panic!("unexpected polling"),
+        )
+        .unwrap_err();
+        assert!(err.contains("changed during review"));
+    }
+}

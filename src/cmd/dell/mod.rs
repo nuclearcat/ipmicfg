@@ -1,4 +1,5 @@
-//! Dell 13G settings and explicitly requested profile changes.
+//! Dell 13G settings and explicitly requested changes.
+mod bios;
 mod profile;
 mod wire;
 
@@ -13,19 +14,20 @@ use crate::cli::DellArgs;
 use crate::cmd::confirm;
 use crate::conn::Conn;
 use crate::ui;
-use profile::Profile;
+use profile::Change;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Group {
     Thermal,
     Power,
     Bios,
+    Processor,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Operation {
     Get(Group),
-    Set(Profile),
+    Set(Change),
     QueueBios,
 }
 
@@ -65,7 +67,7 @@ pub fn run(conn: &mut Conn, path: &str, args: &DellArgs) -> Result<(), String> {
     let device = conn
         .send_recv(GetDeviceId)
         .map_err(|e| format!("Get Device ID failed: {e:?}"))?;
-    let mut execute = |operation| {
+    let execute = |operation| {
         if Path::new("/var/run/local_racadm.pid").exists() {
             return Err(
                 "local RACADM appears busy. Retry when the other command has finished.".into(),
@@ -93,26 +95,61 @@ pub fn run(conn: &mut Conn, path: &str, args: &DellArgs) -> Result<(), String> {
             || std::thread::sleep(Duration::from_millis(250)),
         )
     };
+    dispatch(args, "local iDRAC8", execute)
+}
+
+fn dispatch(
+    args: &DellArgs,
+    source: &str,
+    mut execute: impl FnMut(Operation) -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
     match args {
         DellArgs::Bios {
+            get: Some(query), ..
+        } => bios::inspect(*query, source, execute),
+        DellArgs::Bios {
+            set: Some(edit),
+            queue,
+            options,
+            ..
+        } => profile::change(
+            Change::BiosSetting(*edit),
+            *queue,
+            options,
+            execute,
+            confirm,
+        ),
+        DellArgs::Bios {
             action: None,
+            get: None,
+            set: None,
             profile: Some(p),
             options,
             queue,
-        } => profile::change(Profile::Bios(*p), *queue, options, execute, confirm),
+        } => profile::change(Change::Bios(*p), *queue, options, execute, confirm),
         DellArgs::Thermal {
             profile: Some(p),
             options,
-        } => profile::change(Profile::Thermal(*p), false, options, execute, confirm),
+        } => profile::change(Change::Thermal(*p), false, options, execute, confirm),
         _ => render(
             args.group(),
             &execute(Operation::Get(args.group()))?,
-            "local iDRAC8",
+            source,
         ),
     }
 }
 
 pub fn import(args: &DellArgs, path: &Path) -> Result<(), String> {
+    if let DellArgs::Bios {
+        set: Some(_),
+        options,
+        ..
+    } = args
+    {
+        if !options.dry_run {
+            return Err("a saved RACADM report supports --set only with --dry-run".into());
+        }
+    }
     let input: Box<dyn Read> = if path == Path::new("-") {
         Box::new(io::stdin().lock())
     } else {
@@ -127,7 +164,10 @@ pub fn import(args: &DellArgs, path: &Path) -> Result<(), String> {
     if bytes.len() as u64 > LIMIT {
         return Err("saved RACADM settings exceed 64 KiB".into());
     }
-    render(args.group(), &bytes, "supplied RACADM output")
+    dispatch(args, "supplied RACADM output", |op| match op {
+        Operation::Get(_) => Ok(bytes.clone()),
+        _ => Err("a saved report cannot submit a change".into()),
+    })
 }
 
 impl Group {
@@ -136,6 +176,7 @@ impl Group {
             Self::Thermal => "System.ThermalSettings",
             Self::Power => "System.Power",
             Self::Bios => "BIOS.SysProfileSettings",
+            Self::Processor => "BIOS.ProcSettings",
         }
     }
 
@@ -143,6 +184,18 @@ impl Group {
     // write-only actions and unrelated data from imported text.
     fn keys(self) -> &'static [&'static str] {
         match self {
+            Self::Processor => &[
+                "LogicalProc",
+                "ProcVirtualization",
+                "ProcX2Apic",
+                "ProcHwPrefetcher",
+                "ProcAdjCacheLine",
+                "DcuStreamerPrefetcher",
+                "DcuIpPrefetcher",
+                "ProcCores",
+                "Proc1NumCores",
+                "Proc2NumCores",
+            ],
             Self::Thermal => &[
                 "ThermalProfile",
                 "ThirdPartyPCIFanResponse",
@@ -245,6 +298,14 @@ struct Setting<'a> {
 }
 
 fn parse(group: Group, bytes: &[u8]) -> Result<Vec<Setting<'_>>, String> {
+    let rows = parse_fields(group, bytes)?;
+    if rows.is_empty() {
+        return Err(format!("no {} fields found in RACADM output", group.name()));
+    }
+    Ok(rows)
+}
+
+fn parse_fields(group: Group, bytes: &[u8]) -> Result<Vec<Setting<'_>>, String> {
     let text = report(bytes)?;
     let keys = group.keys();
     let mut values = vec![None; keys.len()];
@@ -272,11 +333,7 @@ fn parse(group: Group, bytes: &[u8]) -> Result<Vec<Setting<'_>>, String> {
             return Err(format!("duplicate RACADM field {}", keys[i]));
         }
     }
-    let rows: Vec<_> = values.into_iter().flatten().collect();
-    if rows.is_empty() {
-        return Err(format!("no {} fields found in RACADM output", group.name()));
-    }
-    Ok(rows)
+    Ok(values.into_iter().flatten().collect())
 }
 
 impl Setting<'_> {

@@ -2,20 +2,23 @@
 //! setting and must be explicitly requested. Neither operation reboots the host.
 use clap::ValueEnum;
 
-use super::{parse, report, Group, Operation};
+use super::{bios, parse, report, Group, Operation};
+use crate::cli::bios::Edit;
 use crate::cli::{BiosProfile, ProfileOptions, ThermalProfile};
 use crate::ui;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Profile {
+pub(super) enum Change {
     Bios(BiosProfile),
+    BiosSetting(Edit),
     Thermal(ThermalProfile),
 }
 
-impl Profile {
+impl Change {
     pub(super) fn group(self) -> Group {
         match self {
             Self::Bios(_) => Group::Bios,
+            Self::BiosSetting(edit) => bios::group(edit.field()),
             Self::Thermal(_) => Group::Thermal,
         }
     }
@@ -23,12 +26,14 @@ impl Profile {
     pub(super) fn key(self) -> &'static str {
         match self {
             Self::Bios(_) => "SysProfile",
+            Self::BiosSetting(edit) => edit.field().key,
             Self::Thermal(_) => "ThermalProfile",
         }
     }
 
     pub(super) fn token(self) -> &'static str {
         match self {
+            Self::BiosSetting(edit) => edit.token(),
             Self::Bios(BiosProfile::Performance) => "PerfOptimized",
             Self::Bios(BiosProfile::Dapc) => "PerfPerWattOptimizedDapc",
             Self::Bios(BiosProfile::Os) => "PerfPerWattOptimizedOs",
@@ -42,7 +47,7 @@ impl Profile {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Bios(_) => self.token(),
+            Self::Bios(_) | Self::BiosSetting(_) => self.token(),
             Self::Thermal(ThermalProfile::Default) => "Default Thermal Profile Settings",
             Self::Thermal(ThermalProfile::Performance) => "Maximum Performance",
             Self::Thermal(ThermalProfile::MinimumPower) => "Minimum Power",
@@ -54,6 +59,7 @@ impl Profile {
             value.eq_ignore_ascii_case(p.label()) || value.eq_ignore_ascii_case(p.token())
         };
         match self {
+            Self::BiosSetting(edit) => return edit.field().decode(value).map(Self::BiosSetting),
             Self::Bios(_) => BiosProfile::value_variants()
                 .iter()
                 .copied()
@@ -67,7 +73,7 @@ impl Profile {
         }
         .ok_or_else(|| {
             format!(
-                "unrecognized {} value. Inspect the settings before changing the profile.",
+                "unrecognized {} value. Inspect the settings before making a change.",
                 self.key()
             )
         })
@@ -76,33 +82,30 @@ impl Profile {
 
 #[derive(Debug, PartialEq, Eq)]
 struct State {
-    current: Profile,
-    pending: Option<Profile>,
+    current: Change,
+    pending: Option<Change>,
     read_only: bool,
 }
 
 type Execute<'a> = dyn FnMut(Operation) -> Result<Vec<u8>, String> + 'a;
 
-fn read(desired: Profile, execute: &mut Execute<'_>) -> Result<State, String> {
+fn read(desired: Change, execute: &mut Execute<'_>) -> Result<State, String> {
     let bytes = execute(Operation::Get(desired.group()))?;
-    let field = parse(desired.group(), &bytes)?
-        .into_iter()
+    let fields = parse(desired.group(), &bytes)?;
+    let field = fields
+        .iter()
         .find(|item| item.key == desired.key())
         .ok_or_else(|| format!("iDRAC8 did not return {}", desired.key()))?;
-    // E.g. SysProfile=PerfPerWattOptimizedDapc (Pending Value=PerfOptimized)
-    let (current, pending) = match field.value.split_once('(') {
-        Some((value, rest)) => {
-            let (_, staged) = rest
-                .strip_suffix(')')
-                .and_then(|v| v.split_once('='))
-                .filter(|(name, _)| name.trim().eq_ignore_ascii_case("Pending Value"))
-                .ok_or("unrecognized pending profile syntax")?;
-            (value.trim(), Some(desired.decode(staged.trim())?))
+    let (current, pending) = bios::split_pending(field.value)?;
+    let current = desired.decode(current)?;
+    let pending = pending.map(|s| desired.decode(s)).transpose()?;
+    if let Change::BiosSetting(edit) = desired {
+        if current != desired || pending.is_some() {
+            bios::validate(edit, &fields)?;
         }
-        None => (field.value, None),
-    };
+    }
     Ok(State {
-        current: desired.decode(current)?,
+        current,
         pending,
         read_only: field.read_only,
     })
@@ -125,29 +128,35 @@ fn job_id(bytes: &[u8]) -> Result<&str, String> {
 }
 
 pub(super) fn change(
-    desired: Profile,
+    desired: Change,
     queue: bool,
     options: &ProfileOptions,
     mut execute: impl FnMut(Operation) -> Result<Vec<u8>, String>,
     confirm: impl FnOnce(&str) -> bool,
 ) -> Result<(), String> {
-    let bios = matches!(desired, Profile::Bios(_));
+    let bios = !matches!(desired, Change::Thermal(_));
     if queue && !bios {
-        return Err("only a BIOS profile can use --queue".into());
+        return Err("only a BIOS change can use --queue".into());
     }
     let before = read(desired, &mut execute)?;
-    ui::header(desired.group().name());
+    if options.input.from.is_some() {
+        if !options.dry_run {
+            return Err("a saved report supports previews only".into());
+        }
+        ui::header(&format!("{} (saved report)", desired.group().name()));
+    } else {
+        ui::header(desired.group().name());
+    }
     ui::kv(desired.key(), before.current.label(), 18);
     if let Some(pending) = before.pending {
         ui::kv("Pending", pending.label(), 18);
         if pending != desired {
             return Err(
-                "a different profile is pending. Resolve it before submitting another change."
-                    .into(),
+                "a different value is pending. Resolve it before submitting another change.".into(),
             );
         }
         if !queue {
-            println!("  The requested profile is already pending. No write sent.");
+            println!("  The requested value is already pending. No write sent.");
             return Ok(());
         }
     } else if before.current == desired {
@@ -157,11 +166,18 @@ pub(super) fn change(
         return Err(format!("iDRAC8 marks {} as read-only", desired.key()));
     }
     ui::kv("Requested", desired.label(), 18);
+    if let Change::BiosSetting(edit) = desired {
+        if let Some(note) = edit.impact() {
+            println!("  {note}");
+        }
+    }
     if before.pending.is_none() {
         ui::kv("Change", &Operation::Set(desired).command(), 18);
     }
     if bios {
-        println!("  The BIOS profile can change CPU and memory settings.");
+        if matches!(desired, Change::Bios(_)) {
+            println!("  The BIOS profile can change CPU and memory settings.");
+        }
         if queue {
             ui::kv("BIOS job", &Operation::QueueBios.command(), 18);
             println!("  The job applies ALL pending BIOS settings on the next manual reboot.");
@@ -178,26 +194,26 @@ pub(super) fn change(
     let prompt = if queue {
         "Proceed and queue ALL pending BIOS changes without rebooting?"
     } else {
-        "Submit this profile change without rebooting?"
+        "Submit this change without rebooting?"
     };
     if !options.yes {
         if !confirm(prompt) {
             return Err("cancelled without writing".into());
         }
         if read(desired, &mut execute)? != before {
-            return Err("profile changed during confirmation. No write or job sent.".into());
+            return Err("setting changed during confirmation. No write or job sent.".into());
         }
     }
     let verified = if before.pending.is_none() {
         let response = execute(Operation::Set(desired)).map_err(|e| {
             format!(
-                "profile request failed ({e}). Check current and pending settings before retrying."
+                "change request failed ({e}). Check current and pending settings before retrying."
             )
         })?;
         report(&response)?;
         read(desired, &mut execute).map_err(|e| {
             format!(
-            "profile submitted but verification failed ({e}). Inspect the settings before retrying."
+            "change submitted but verification failed ({e}). Inspect the settings before retrying."
         )
         })?
     } else {
@@ -206,7 +222,7 @@ pub(super) fn change(
     if let Some(pending) = verified.pending {
         if pending != desired {
             return Err(
-                "pending profile differs from the requested value. No job submitted.".into(),
+                "pending setting differs from the requested value. No job submitted.".into(),
             );
         }
         ui::kv("Verified pending", desired.label(), 18);
@@ -214,21 +230,23 @@ pub(super) fn change(
             let id = execute(Operation::QueueBios)
                 .and_then(|data| job_id(&data).map(str::to_owned))
                 .map_err(|e| format!(
-                    "profile is staged but the BIOS job could not be confirmed ({e}). Check the iDRAC job queue before retrying."
+                    "change is staged but the BIOS job could not be confirmed ({e}). Check the iDRAC job queue before retrying."
                 ))?;
             ui::kv("BIOS job ID", &id, 18);
-            println!("  Verify the job and profile after the next manual reboot.");
+            println!("  Verify the job and setting after the next manual reboot.");
         } else if bios {
-            println!("  Review all pending BIOS settings before using --queue with this profile.");
+            println!(
+                "  Review all pending BIOS settings before repeating this command with --queue."
+            );
         }
     } else if verified.current == desired {
         ui::kv("Verified setting", desired.label(), 18);
         if queue {
-            println!("  No pending profile. No BIOS job submitted.");
+            println!("  No pending change. No BIOS job submitted.");
         }
     } else {
         return Err(
-            "profile verification failed. Check current and pending settings. No job submitted."
+            "setting verification failed. Check current and pending settings. No job submitted."
                 .into(),
         );
     }

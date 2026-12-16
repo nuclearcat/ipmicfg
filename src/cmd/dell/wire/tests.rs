@@ -1,15 +1,21 @@
 use super::*;
 use crate::cli::BiosProfile;
-use crate::cmd::dell::{Group, Profile};
+use crate::cmd::dell::{Change, Group};
 
 const ID: &[u8] = &[0x11, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0x20, 0];
 const CAPABILITY: &[u8] = &[0, 1, 0, 0, 0, 1];
 const READ: Operation = Operation::Get(Group::Thermal);
-const WRITE: Operation = Operation::Set(Profile::Bios(BiosProfile::Performance));
+const WRITE: Operation = Operation::Set(Change::Bios(BiosProfile::Performance));
+
+fn setting() -> Operation {
+    Operation::Set(Change::BiosSetting(
+        crate::cli::bios::DELL.edit("hyper-threading=off").unwrap(),
+    ))
+}
 
 #[test]
 fn non_dell_unknown_generation_or_disabled_racadm_never_submit_an_operation() {
-    for op in [READ, WRITE, Operation::QueueBios] {
+    for op in [READ, WRITE, setting(), Operation::QueueBios] {
         assert!(execute(0x157, op, &mut |_, _, _| panic!(), || panic!()).is_err());
         let mut wrong_gen = ID.to_vec();
         wrong_gen[10] = 0x10;
@@ -115,6 +121,8 @@ fn framed_operations_reassemble_overlapping_chunks_and_multi_byte_offsets() {
         for op in [
             READ,
             WRITE,
+            setting(),
+            Operation::Get(Group::Processor),
             Operation::Get(Group::Power),
             Operation::QueueBios,
         ] {

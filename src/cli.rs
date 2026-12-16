@@ -1,4 +1,5 @@
 //! Command-line interface definition.
+pub mod bios;
 mod help;
 
 use std::ffi::OsString;
@@ -233,6 +234,7 @@ pub enum FujitsuArgs {
         /// Set the iRMC power mode.
         #[arg(
             long,
+            group = "change",
             value_enum,
             value_name = "MODE",
             ignore_case = true,
@@ -247,14 +249,22 @@ pub enum FujitsuArgs {
         #[arg(long)]
         thresholds: bool,
     },
-    /// Show firmware and CPUs or manage the BIOS energy profile.
+    /// Show firmware and CPUs or stage BIOS settings through iRMC.
     #[command(help_template = help::GUIDE, after_help = help::FUJITSU_BIOS)]
     Bios {
         #[arg(value_enum, value_name = "list", conflicts_with_all = [
             "sockets", "profile", "configure_policy", "from", "irmc", "user",
-            "password_stdin", "ca_cert", "dry_run", "yes"
+            "password_stdin", "ca_cert", "dry_run", "yes", "get", "set"
         ])]
         action: Option<BiosAction>,
+        /// Inspect one BIOS setting or all recognized fields in a snapshot.
+        #[arg(long, value_name = "NAME", value_parser = |s: &str| bios::FUJITSU.query(s),
+            requires = "profile_source", conflicts_with_all = ["profile", "set", "configure_policy", "dry_run", "yes"])]
+        get: Option<bios::Query>,
+        /// Stage one documented setting from a fresh eLCM snapshot.
+        #[arg(long, value_name = "NAME=VALUE", value_parser = |s: &str| bios::FUJITSU.edit(s),
+            group = "change", requires = "profile_source", conflicts_with = "configure_policy")]
+        set: Option<bios::Edit>,
         /// CPU sockets to read over IPMI (1 to 8).
         #[arg(long, value_name = "N", default_value_t = 2, conflicts_with = "profile_source", value_parser = clap::value_parser!(u8).range(1..=8))]
         sockets: u8,
@@ -263,6 +273,7 @@ pub enum FujitsuArgs {
         /// Stage a BIOS energy profile.
         #[arg(
             long,
+            group = "change",
             value_enum,
             value_name = "MODE",
             ignore_case = true,
@@ -303,10 +314,10 @@ pub struct FujitsuProfileOptions {
     #[arg(long, requires = "irmc", value_name = "FILE")]
     pub ca_cert: Option<PathBuf>,
     /// Preview the exact change without submitting a job.
-    #[arg(long, requires = "profile", conflicts_with = "yes")]
+    #[arg(long, requires = "change", conflicts_with = "yes")]
     pub dry_run: bool,
     /// Skip confirmation for this profile change.
-    #[arg(long, requires = "profile")]
+    #[arg(long, requires = "change")]
     pub yes: bool,
 }
 
@@ -346,6 +357,7 @@ pub enum DellArgs {
         /// Set the thermal profile.
         #[arg(
             long,
+            group = "change",
             value_enum,
             value_name = "MODE",
             ignore_case = true,
@@ -362,7 +374,7 @@ pub enum DellArgs {
         after_help = help::DELL_POWER
     )]
     Power(DellInput),
-    /// Show CPU and memory policy or manage the Dell BIOS system profile.
+    /// Inspect or stage Dell BIOS profiles and individual settings.
     #[command(
         aliases = ["BIOS.SysProfileSettings", "bios.sysprofilesettings"],
         help_template = help::GUIDE,
@@ -370,12 +382,21 @@ pub enum DellArgs {
     )]
     Bios {
         #[arg(value_enum, value_name = "list", conflicts_with_all = [
-            "from", "profile", "queue", "dry_run", "yes"
+            "from", "profile", "queue", "dry_run", "yes", "get", "set"
         ])]
         action: Option<BiosAction>,
+        /// Inspect one BIOS setting or all recognized fields.
+        #[arg(long, value_name = "NAME", value_parser = |s: &str| bios::DELL.query(s),
+            conflicts_with_all = ["profile", "set", "queue", "dry_run", "yes"])]
+        get: Option<bios::Query>,
+        /// Stage one documented setting. Use --dry-run for a preview.
+        #[arg(long, value_name = "NAME=VALUE", value_parser = |s: &str| bios::DELL.edit(s),
+            group = "change")]
+        set: Option<bios::Edit>,
         /// Stage a system profile.
         #[arg(
             long,
+            group = "change",
             value_enum,
             value_name = "MODE",
             ignore_case = true,
@@ -383,7 +404,7 @@ pub enum DellArgs {
         )]
         profile: Option<BiosProfile>,
         /// Queue ALL pending BIOS settings for the next manual reboot.
-        #[arg(long, requires = "profile")]
+        #[arg(long, requires = "change")]
         queue: bool,
         #[command(flatten)]
         options: ProfileOptions,
@@ -402,10 +423,10 @@ pub struct ProfileOptions {
     #[command(flatten)]
     pub input: DellInput,
     /// Show the planned change without writing or scheduling anything.
-    #[arg(long, requires = "profile", conflicts_with = "yes")]
+    #[arg(long, requires = "change", conflicts_with = "yes")]
     pub dry_run: bool,
     /// Skip confirmation for this profile change.
-    #[arg(long, requires = "profile")]
+    #[arg(long, requires = "change")]
     pub yes: bool,
 }
 
@@ -1172,6 +1193,8 @@ mod tests {
             cli.command,
             Command::Dell(DellArgs::Bios {
                 action: None,
+                get: None,
+                set: None,
                 profile: Some(BiosProfile::Performance),
                 queue: true,
                 options: ProfileOptions {

@@ -14,6 +14,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::cli::bios::{Edit, Query};
 use crate::cli::{ConnOpts, FujitsuArgs, FujitsuProfileOptions, IrmcBiosProfile, IrmcPowerProfile};
 use crate::cmd::confirm;
 use crate::ui;
@@ -26,15 +27,20 @@ const MAX_POLLS: usize = 60;
 enum Selection {
     Power(Option<IrmcPowerProfile>),
     Bios(Option<IrmcBiosProfile>, bool),
+    Inspect(Query),
+    SetBios(Edit),
 }
 
 impl Selection {
     fn is_bios(self) -> bool {
-        matches!(self, Self::Bios(..))
+        !matches!(self, Self::Power(_))
     }
 
     fn change_requested(self) -> bool {
-        matches!(self, Self::Power(Some(_)) | Self::Bios(Some(_), _))
+        matches!(
+            self,
+            Self::Power(Some(_)) | Self::Bios(Some(_), _) | Self::SetBios(_)
+        )
     }
 }
 
@@ -76,6 +82,16 @@ pub(crate) fn run(
     let (selection, opts) = match args {
         FujitsuArgs::Power { profile, options } => (Selection::Power(*profile), options),
         FujitsuArgs::Bios {
+            get: Some(query),
+            options,
+            ..
+        } => (Selection::Inspect(*query), options),
+        FujitsuArgs::Bios {
+            set: Some(edit),
+            options,
+            ..
+        } => (Selection::SetBios(*edit), options),
+        FujitsuArgs::Bios {
             profile,
             configure_policy,
             options,
@@ -83,7 +99,10 @@ pub(crate) fn run(
         } => (Selection::Bios(*profile, *configure_policy), options),
         FujitsuArgs::Thermal { .. } => return None,
     };
-    if opts.irmc.is_none() && opts.from.is_none() && !selection.change_requested() {
+    if opts.irmc.is_none()
+        && opts.from.is_none()
+        && matches!(selection, Selection::Bios(None, _) | Selection::Power(None))
+    {
         return None;
     }
     if conn.host.is_some() || conn.device.is_some() {

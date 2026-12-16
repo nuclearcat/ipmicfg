@@ -16,6 +16,7 @@ directly or over the network.
 | Configuration | `dell thermal --profile` / `dell bios --profile` | Preview or change a Dell thermal or BIOS system profile |
 | Monitoring | `fujitsu power` / `fujitsu thermal` / `fujitsu bios` | Read PRIMERGY power, cooling, firmware and CPU data |
 | Configuration | `fujitsu power --profile` / `fujitsu bios --profile` | Preview or submit iRMC S4 power and BIOS energy policies through eLCM |
+| Configuration | `dell bios` / `fujitsu bios` with `--get` or `--set` | Read or stage individual CPU and memory settings |
 | Monitoring | `cooling` | Dell PCIe cooling policy, local NIC slots and optional Lifecycle Log evidence |
 | Configuration | `cooling pcie-response` | Read, preview or change Dell's chassis-wide third-party PCIe cooling response |
 | Monitoring | `sel` | Read, summarize and clear the System Event Log |
@@ -96,10 +97,11 @@ ipmicfg dell bios help
 ipmicfg dell bios list
 ```
 
-Each list starts with the profiles ipmicfg can stage, followed by other
-performance settings in the model's BIOS setup. ipmicfg cannot change those
-settings individually. The list is a reference. Availability depends on the
-installed CPU, firmware and selected profile.
+Each list shows the profiles, individual setting names and allowed values
+known to ipmicfg. Use `--get all` for fields present on a Dell host or in a
+Fujitsu snapshot. `--get NAME` also shows the firmware key and accepted values.
+Availability depends on the CPU, memory, firmware and selected profile.
+An asterisk marks settings that require Custom mode.
 
 | Model | BIOS profile supported by ipmicfg | Reference for individual settings |
 | --- | --- | --- |
@@ -110,6 +112,38 @@ To see reported values, use `ipmicfg dell bios` on the Dell host. On Fujitsu,
 `ipmicfg fujitsu bios` reads firmware and CPU data over IPMI. Use
 `ipmicfg fujitsu bios --from SystemConfig.json` or `--irmc HOST --user NAME`
 to read the energy policy from a stored snapshot, which can be stale.
+
+### Changing one BIOS setting
+
+Use `--set NAME=VALUE` once per command. Use the name in `bios list` or
+the vendor key, such as `ProcTurboMode` or `TurboModeEnabled`. Switches
+accept `on` and `off`, `enabled` and `disabled`, or `true` and `false`.
+Names and values are case-insensitive. You cannot combine `--set` with
+`--profile` or forward arbitrary RACADM commands or JSON.
+
+```sh
+# Dell, on the managed host
+ipmicfg dell bios --get all
+ipmicfg dell bios --get hyper-threading
+ipmicfg dell bios --set hyper-threading=on --dry-run
+ipmicfg dell bios --set turbo=off --queue --dry-run
+
+# Fujitsu, offline with the synthetic snapshot in this repository
+ipmicfg fujitsu bios --from tests/fixtures/fujitsu-system-config.json --get all
+ipmicfg fujitsu bios --from tests/fixtures/fujitsu-system-config.json --set turbo=off --dry-run
+
+# Fujitsu, using the stored iRMC snapshot
+ipmicfg fujitsu bios --irmc irmc.example.org --user operator --get turbo
+ipmicfg fujitsu bios --irmc irmc.example.org --user operator --set turbo=off --dry-run
+```
+
+**Start with a preview.** Review the target, current or stored value,
+requested value and exact command or payload. A saved file can only be used
+for inspection or preview. Remove `--dry-run` on a connected target to stage
+the change after confirmation. `--yes` skips confirmation. No command here
+reboots the host. Verify the result after the next manual reboot.
+Hardware can impose additional limits, especially on core counts and speeds.
+BIOS writes have been tested in simulation only.
 
 ## Examples
 
@@ -266,12 +300,32 @@ for current readings.
 
 To inspect saved output offline, supply up to 64 KiB of English RACADM
 text with `--from FILE` or `--from -`. Importing never opens a BMC
-connection and cannot be combined with profile changes.
+connection. You can preview individual changes with `--set` and
+`--dry-run`. Profile changes require a live controller.
 
 ```sh
 ipmicfg dell bios --from bios-profile.txt
+racadm get BIOS.ProcSettings | ipmicfg dell bios --from - --get all
 racadm get System.ThermalSettings | ipmicfg dell thermal --from -
 ```
+
+### Individual Dell settings
+
+The [processor group](https://dl.dell.com/topicspdf/idrac8-lifecycle-controller-v2818181_cli-guide_en-us.pdf#page=406)
+includes Hyper-Threading, virtualization, core count and prefetchers.
+The [system profile group](https://dl.dell.com/topicspdf/idrac8-lifecycle-controller-v2818181_cli-guide_en-us.pdf#page=447)
+includes Turbo Boost, C-states, CPU power management, uncore frequency
+and memory controls. To change a starred setting, the system profile
+must already be Custom. Preview that separate change with
+`ipmicfg dell bios --profile custom --queue --dry-run`. Confirm the active
+profile after reboot before changing individual fields.
+
+ipmicfg checks for missing fields, read-only markers, conflicting pending
+values and setting dependencies. It reads back the result before queuing a
+job. To stage several changes, submit them one at a time without `--queue`,
+review all pending settings in iDRAC, then repeat a matching pending change
+with `--queue`. One job applies **all pending BIOS changes**. If an operation
+fails, previously staged changes can remain pending.
 
 ### Changing a profile
 
@@ -348,6 +402,16 @@ ipmicfg fujitsu power --from tests/fixtures/fujitsu-system-config.json --profile
 ipmicfg fujitsu bios --from tests/fixtures/fujitsu-system-config.json --profile performance --dry-run
 ```
 
+### Individual Fujitsu settings
+
+The [Fujitsu Server Profile Specification, §§14.4 and 14.7](https://manualzz.com/doc/62120224/fujitsu-out-of-band-management-and-irmc-manual)
+defines `CpuConfig` and `MemoryConfig`. The command sends only the requested
+field and required metadata. Missing fields are rejected. For example,
+`--set turbo=off` sends the JSON boolean `TurboModeEnabled` set to `false`.
+It leaves the OS energy override alone. If a starred setting is locked,
+preview `--set power-technology=Custom` separately. After a change, reboot
+manually and refresh the stored snapshot before the next edit.
+
 ### Changing a power or BIOS profile
 
 The [Fujitsu Server Profile Specification, §§14.4 and 15.18](https://manualzz.com/doc/62120224/fujitsu-out-of-band-management-and-irmc-manual)
@@ -385,13 +449,14 @@ Files cannot submit changes.
 - **Power** can change immediately. The command refuses to replace a
   stored schedule or power limit. Low noise is an iRMC power mode.
   `fujitsu thermal` only reads sensors.
-- **BIOS** requires Custom power technology and an enabled OS energy
+- **BIOS energy profile** requires Custom power technology and an enabled OS energy
   override. Use `--configure-policy` with the profile to explicitly
   include missing prerequisites. Check the
   [D3289 BIOS guide, pp. 24–26](https://device.report/m/ac5f7a5d4226bc0f54558cbbf15ee6b271d921ea664d828b100cc1143de2b424).
-  Confirm that permanent BIOS configuration storage is already active
-  on the server. ipmicfg requires the corresponding flag in the snapshot
-  and requests `inhibit_reboot` so activation waits for a manual reboot.
+
+For every BIOS change, confirm that permanent BIOS configuration storage is
+active on the server. ipmicfg requires the corresponding flag in the snapshot
+and requests `inhibit_reboot` so activation waits for a manual reboot.
 
 ipmicfg checks the iRMC S4 response and schema versions, rereads the
 snapshot before submitting, then follows the returned job ID. A completed

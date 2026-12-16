@@ -62,7 +62,7 @@ fn trailing_help_exits_before_connecting_or_opening_input() {
 }
 
 #[test]
-fn bios_lists_are_offline_and_distinguish_individual_controls() {
+fn bios_lists_are_offline_and_show_individual_controls() {
     for (vendor, model, profile) in [
         ("fujitsu", "RX2540 M1", "balanced-energy"),
         ("dell", "R730xd", "dapc"),
@@ -76,8 +76,8 @@ fn bios_lists_are_offline_and_distinguish_individual_controls() {
             model,
             "Offline",
             profile,
-            "Hyper-Threading",
-            "cannot change these individually",
+            "hyper-threading",
+            "--set NAME=VALUE",
         ] {
             assert!(text.contains(term), "{term} in {text}");
         }
@@ -287,5 +287,141 @@ fn fujitsu_rejects_oversized_and_malformed_profiles_without_printing_them() {
         let msg = String::from_utf8(out.stderr).unwrap();
         assert!(msg.contains("1 MiB") || msg.contains("invalid eLCM"));
         assert!(!msg.contains("fixture"));
+    }
+}
+
+#[test]
+fn dell_individual_settings_accept_saved_groups_without_touching_a_device() {
+    let data = b"SysProfile=Custom\nLogicalProc=Enabled\n#ProcCStates=Disabled\n\
+        ProcTurboMode=Disabled (Pending Value=Enabled)\nPassword=ignored\n";
+    let get = run(&["dell", "bios", "--get", "all", "--from", "-"], data);
+    assert!(get.status.success(), "{get:?}");
+    let text = String::from_utf8(get.stdout).unwrap();
+    assert!(
+        text.contains("hyper-threading") && text.contains("Custom") && text.contains("read-only")
+    );
+    assert!(text
+        .lines()
+        .any(|l| l.split_whitespace().eq(["turbo", "off", "on"])));
+    assert!(!text.contains("ignored"));
+    let get = run(
+        &["dell", "bios", "--get", "LogicalProc", "--from", "-"],
+        data,
+    );
+    let text = String::from_utf8(get.stdout).unwrap();
+    assert!(
+        get.status.success()
+            && text.contains("BIOS.ProcSettings.LogicalProc")
+            && !text.contains("turbo")
+    );
+    let preview = run(
+        &[
+            "dell",
+            "bios",
+            "--from",
+            "-",
+            "--set",
+            "hyper-threading=off",
+            "--queue",
+            "--dry-run",
+        ],
+        data,
+    );
+    assert!(preview.status.success(), "{preview:?}");
+    let text = String::from_utf8(preview.stdout).unwrap();
+    assert!(text.contains("racadm set BIOS.ProcSettings.LogicalProc 'Disabled'"));
+    assert!(text.contains("ALL pending BIOS") && text.contains("No write or job sent"));
+}
+
+#[test]
+fn fujitsu_individual_settings_accept_typed_snapshots_and_preview_only_requested_data() {
+    let data = include_bytes!("fixtures/fujitsu-system-config.json");
+    let get = run(&["irmc", "bios", "--from", "-", "--get", "all"], data);
+    let text = String::from_utf8(get.stdout).unwrap();
+    assert!(
+        get.status.success() && text.contains("hyper-threading") && text.contains("c6-retention")
+    );
+    assert!(text.contains("ddr-performance") && !text.contains("MonitoringEnabled"));
+    for (arg, expected, absent) in [
+        (
+            "TurboModeEnabled=off",
+            r#""TurboModeEnabled": false"#,
+            "MemoryConfig",
+        ),
+        (
+            "ddr-performance=EnergyOptimized",
+            r#""DdrPerformance": "EnergyOptimized""#,
+            "CpuConfig",
+        ),
+    ] {
+        let out = run(
+            &["fujitsu", "bios", "--from", "-", "--set", arg, "--dry-run"],
+            data,
+        );
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            text.contains(expected)
+                && text.contains("inhibit_reboot")
+                && text.contains("No change submitted")
+        );
+        assert!(!text.contains(absent) && !text.contains("MonitoringEnabled"));
+    }
+}
+
+#[test]
+fn bios_set_and_get_reject_ambiguous_requests_before_any_io() {
+    for vendor in ["fujitsu", "dell"] {
+        for extra in [
+            "list --get all",
+            "list --set turbo=on",
+            "--get turbo --set turbo=off",
+            "--get turbo --yes",
+            "--get turbo --dry-run",
+            "--set turbo=on --dry-run --yes",
+            "--set turbo=off --set c1e=off",
+            "--set turbo=invalid",
+            "--set unknown=on",
+            "--set turbo=off --profile performance",
+        ] {
+            let mut args = vec![vendor, "bios", "--from", "should-not-open"];
+            args.extend(extra.split_whitespace());
+            let out = run(&args, &[]);
+            assert_eq!(out.status.code(), Some(2), "{args:?} {out:?}");
+            assert!(out.stdout.is_empty());
+        }
+        let out = run(
+            &[
+                vendor,
+                "bios",
+                "--from",
+                "should-not-open",
+                "--set",
+                "turbo=on",
+            ],
+            &[],
+        );
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            !out.status.success() && err.contains("--dry-run") && !err.contains("should-not-open")
+        );
+    }
+    for args in [
+        &["fujitsu", "bios", "--set", "turbo=on"][..],
+        &["fujitsu", "bios", "--get", "all"],
+        &[
+            "fujitsu",
+            "bios",
+            "--from",
+            "-",
+            "--set",
+            "c1e=on",
+            "--configure-policy",
+        ],
+        &["dell", "bios", "--from", "-", "--get", "all", "--queue"],
+        &["dell", "thermal", "--set", "turbo=off"],
+        &["fujitsu", "power", "--set", "turbo=off"],
+    ] {
+        assert_eq!(run(args, &[]).status.code(), Some(2), "{args:?}");
     }
 }

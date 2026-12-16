@@ -2,8 +2,8 @@ use super::*;
 use crate::cli::{BiosProfile, DellInput, ProfileOptions, ThermalProfile};
 use Operation::{Get, QueueBios, Set};
 
-const BIOS: Profile = Profile::Bios(BiosProfile::Performance);
-const THERMAL: Profile = Profile::Thermal(ThermalProfile::Performance);
+const BIOS: Change = Change::Bios(BiosProfile::Performance);
+const THERMAL: Change = Change::Thermal(ThermalProfile::Performance);
 const OLD: &str = "SysProfile=PerfPerWattOptimizedDapc";
 const STAGED: &str = "SysProfile=PerfPerWattOptimizedDapc (Pending Value=PerfOptimized)";
 const THERMAL_OLD: &str = "ThermalProfile=Default Thermal Profile Settings";
@@ -66,7 +66,7 @@ enum Mode {
 }
 
 fn simulate(
-    desired: Profile,
+    desired: Change,
     queue: bool,
     mode: Mode,
     expected: &[(Operation, &str)],
@@ -258,7 +258,7 @@ fn fixed_command_strings_match_local_racadm_framing() {
         (BiosProfile::Custom, "Custom"),
     ] {
         assert_eq!(
-            Set(Profile::Bios(profile)).command(),
+            Set(Change::Bios(profile)).command(),
             format!("racadm set BIOS.SysProfileSettings.SysProfile '{token}'")
         );
     }
@@ -268,8 +268,244 @@ fn fixed_command_strings_match_local_racadm_framing() {
         (ThermalProfile::MinimumPower, 2),
     ] {
         assert_eq!(
-            Set(Profile::Thermal(profile)).command(),
+            Set(Change::Thermal(profile)).command(),
             format!("racadm set System.ThermalSettings.ThermalProfile '{token}'")
         );
     }
+}
+
+fn bios_edit(text: &str) -> Change {
+    Change::BiosSetting(crate::cli::bios::DELL.edit(text).unwrap())
+}
+
+#[test]
+fn all_dell_settings_stage_one_fixed_command_and_verify_pending() {
+    use crate::cli::bios::DELL;
+    // Independent expected key, previous value and wire token for each field.
+    let cases = [
+        ("hyper-threading=off", "LogicalProc", "Enabled", "Disabled"),
+        (
+            "virtualization=on",
+            "ProcVirtualization",
+            "Disabled",
+            "Enabled",
+        ),
+        (
+            "hardware-prefetch=on",
+            "ProcHwPrefetcher",
+            "Disabled",
+            "Enabled",
+        ),
+        (
+            "adjacent-prefetch=on",
+            "ProcAdjCacheLine",
+            "Disabled",
+            "Enabled",
+        ),
+        (
+            "dcu-streamer=off",
+            "DcuStreamerPrefetcher",
+            "Enabled",
+            "Disabled",
+        ),
+        ("dcu-ip=off", "DcuIpPrefetcher", "Enabled", "Disabled"),
+        ("active-cores=8", "ProcCores", "All", "8"),
+        ("turbo=off", "ProcTurboMode", "Enabled", "Disabled"),
+        (
+            "energy-efficient-turbo=on",
+            "EnergyEfficientTurbo",
+            "Disabled",
+            "Enabled",
+        ),
+        ("c1e=off", "ProcC1E", "Enabled", "Disabled"),
+        ("c-states=on", "ProcCStates", "Disabled", "Enabled"),
+        ("monitor-mwait=off", "MonitorMwait", "Enabled", "Disabled"),
+        (
+            "collaborative-cpu=on",
+            "CollaborativeCpuPerfCtrl",
+            "Disabled",
+            "Enabled",
+        ),
+        ("cpu-power=maxperf", "ProcPwrPerf", "SysDbpm", "MaxPerf"),
+        ("power-saver=on", "PowerSaver", "Disabled", "Enabled"),
+        (
+            "energy-bias=lowpower",
+            "EnergyPerformanceBias",
+            "BalancedPerformance",
+            "LowPower",
+        ),
+        (
+            "uncore-frequency=maxufs",
+            "UncoreFrequency",
+            "DynamicUFS",
+            "MaxUFS",
+        ),
+        ("turbo-cores-1=4", "Proc1TurboCoreNum", "All", "4"),
+        ("turbo-cores-2=2", "Proc2TurboCoreNum", "All", "2"),
+        (
+            "memory-frequency=maxreliability",
+            "MemFrequency",
+            "MaxPerf",
+            "MaxReliability",
+        ),
+        (
+            "patrol-scrub=extended",
+            "MemPatrolScrub",
+            "Standard",
+            "Extended",
+        ),
+        ("memory-refresh=2x", "MemRefreshRate", "1x", "2x"),
+        ("write-data-crc=on", "WriteDataCrc", "Disabled", "Enabled"),
+    ];
+    assert_eq!(cases.len(), DELL.fields.len());
+    for (arg, key, current, next) in cases {
+        let desired = bios_edit(arg);
+        let (group, path) = if Group::Processor.keys().contains(&key) {
+            (Group::Processor, "BIOS.ProcSettings")
+        } else {
+            (Group::Bios, "BIOS.SysProfileSettings")
+        };
+        let get = Get(group);
+        assert_eq!(get.command(), format!("racadm get {path}"));
+        assert_eq!(
+            Set(desired).command(),
+            format!("racadm set {path}.{key} '{next}'")
+        );
+        let mut old = String::new();
+        if group == Group::Bios {
+            for default in [
+                "SysProfile=Custom",
+                "ProcCStates=Disabled",
+                "ProcPwrPerf=SysDbpm",
+                "ProcTurboMode=Enabled",
+            ] {
+                if !default.starts_with(key) {
+                    old.push_str(default);
+                    old.push('\n');
+                }
+            }
+        }
+        old.push_str(&format!("{key}={current}"));
+        let pending = format!("{old} (Pending Value={next})");
+        simulate(
+            desired,
+            false,
+            Mode::Accept,
+            &[
+                (get, &old),
+                (get, &old),
+                (Set(desired), ACK),
+                (get, &pending),
+            ],
+        )
+        .unwrap();
+        simulate(
+            desired,
+            true,
+            Mode::Yes,
+            &[(get, &pending), (QueueBios, JOB)],
+        )
+        .unwrap();
+        simulate(desired, true, Mode::Preview, &[(get, &old)]).unwrap();
+    }
+}
+
+#[test]
+fn individual_changes_require_active_dependencies_and_valid_current_values() {
+    for (arg, data) in [
+        (
+            "turbo=off",
+            "SysProfile=PerfPerWattOptimizedDapc\nProcTurboMode=Enabled",
+        ),
+        (
+            "turbo=off",
+            "SysProfile=Custom (Pending Value=PerfOptimized)\nProcTurboMode=Enabled",
+        ),
+        (
+            "turbo=off",
+            "SysProfile=PerfOptimized (Pending Value=Custom)\nProcTurboMode=Enabled",
+        ),
+        ("turbo=off", "SysProfile=Custom\n#ProcTurboMode=Enabled"),
+        (
+            "turbo=off",
+            "SysProfile=Custom\nProcTurboMode=Enabled (Pending Value=Enabled)",
+        ),
+        (
+            "turbo=off",
+            "SysProfile=Custom\nProcTurboMode=Enabled (Other=Disabled)",
+        ),
+        ("turbo=off", "SysProfile=Custom\nProcTurboMode=on"),
+        (
+            "turbo=off",
+            "SysProfile=Custom\nProcTurboMode=Enabled\nProcTurboMode=Disabled",
+        ),
+        ("turbo=off", "ProcTurboMode=Enabled"),
+        ("turbo=off", "SysProfile=Custom"),
+        (
+            "monitor-mwait=off",
+            "SysProfile=Custom\nProcCStates=Enabled\nMonitorMwait=Enabled",
+        ),
+        (
+            "collaborative-cpu=on",
+            "SysProfile=Custom\nProcPwrPerf=OsDbpm\nCollaborativeCpuPerfCtrl=Disabled",
+        ),
+        ("active-cores=12", "ProcCores=All\nProc1NumCores=8"),
+        ("hyper-threading=on", "#LogicalProc=Disabled"),
+        (
+            "virtualization=off",
+            "ProcVirtualization=Enabled\nProcX2Apic=Enabled",
+        ),
+    ] {
+        let edit = bios_edit(arg);
+        assert!(
+            simulate(edit, true, Mode::Yes, &[(Get(edit.group()), data)]).is_err(),
+            "{arg} {data}"
+        );
+    }
+}
+
+#[test]
+fn setting_changes_skip_noops_recheck_dependencies_and_never_queue_after_failure() {
+    let edit = bios_edit("turbo=off");
+    let get = Get(Group::Bios);
+    let old = "SysProfile=Custom\nProcTurboMode=Enabled";
+    let changed = "SysProfile=PerfOptimized\nProcTurboMode=Enabled";
+    let pending = "SysProfile=Custom\nProcTurboMode=Enabled (Pending Value=Disabled)";
+    simulate(
+        edit,
+        true,
+        Mode::Yes,
+        &[(get, "SysProfile=Custom\nProcTurboMode=Disabled")],
+    )
+    .unwrap();
+    simulate(edit, false, Mode::Yes, &[(get, pending)]).unwrap();
+    assert!(simulate(edit, true, Mode::Cancel, &[(get, old)]).is_err());
+    assert!(simulate(edit, true, Mode::Accept, &[(get, old), (get, changed)]).is_err());
+    assert!(simulate(edit, true, Mode::Yes, &[(get, old), (Set(edit), "timeout")]).is_err());
+    for invalid in [
+        old,
+        changed,
+        "timeout",
+        "SysProfile=Custom\nProcTurboMode=Disabled (Pending Value=Enabled)",
+    ] {
+        assert!(simulate(
+            edit,
+            true,
+            Mode::Yes,
+            &[(get, old), (Set(edit), ACK), (get, invalid)]
+        )
+        .is_err());
+    }
+    simulate(
+        edit,
+        true,
+        Mode::Yes,
+        &[
+            (get, old),
+            (Set(edit), ACK),
+            (get, pending),
+            (QueueBios, JOB),
+        ],
+    )
+    .unwrap();
 }
