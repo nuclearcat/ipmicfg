@@ -1,11 +1,12 @@
 //! View and change BMC LAN configuration.
 
 use ipmi_rs::app::{ChannelMediumType, GetChannelInfo};
-use ipmi_rs::connection::Channel;
+use ipmi_rs::connection::{Channel, CompletionErrorCode};
 use ipmi_rs::transport::{
     GetLanConfigParameters, IpAddressSource, Ipv4Address, Ipv6Status, LanConfigParameter,
     LanConfigParameterData, LanConfigParameterRequest, MacAddress, SetLanConfigParameters,
 };
+use ipmi_rs::IpmiError;
 
 use crate::cli::{LanAction, LanArgs, LanSetArgs, LanShowArgs};
 use crate::cmd::confirm;
@@ -199,10 +200,10 @@ fn set(conn: &mut Conn, args: &LanSetArgs) -> Result<(), String> {
         return Ok(());
     }
 
-    let begin = set_in_progress(conn, channel, 0x01);
-    if let Err(error) = &begin {
+    let acquired = set_in_progress(conn, channel, 0x01)?;
+    if !acquired {
         println!(
-            "  {} transaction marker unavailable: {error}",
+            "  {} controller does not support Set In Progress",
             ui::yellow("note:")
         );
     }
@@ -227,10 +228,12 @@ fn set(conn: &mut Conn, args: &LanSetArgs) -> Result<(), String> {
         }
     }
 
-    if failures.is_empty() && begin.is_ok() {
-        let _ = set_in_progress(conn, channel, 0x02); // optional commit-write
-    }
-    if begin.is_ok() {
+    if acquired {
+        if failures.is_empty() {
+            if let Err(error) = set_in_progress(conn, channel, 0x02) {
+                failures.push(format!("could not commit LAN settings: {error}"));
+            }
+        }
         if let Err(error) = set_in_progress(conn, channel, 0x00) {
             failures.push(format!("could not release Set In Progress: {error}"));
         }
@@ -273,13 +276,30 @@ fn change(
     }
 }
 
-fn set_in_progress(conn: &mut Conn, channel: Channel, value: u8) -> Result<(), String> {
-    conn.send_recv(SetLanConfigParameters::from_request(
+/// Only an explicitly unsupported marker permits an unguarded update.
+/// In particular, 81h means another writer owns the transaction (table 23-2).
+fn set_in_progress(conn: &mut Conn, channel: Channel, value: u8) -> Result<bool, String> {
+    match conn.send_recv(SetLanConfigParameters::from_request(
         channel,
         LanConfigParameter::SetInProgress,
         LanConfigParameterRequest::SetInProgress(value),
-    ))
-    .map_err(|error| format!("{error:?}"))
+    )) {
+        Ok(()) => Ok(true),
+        Err(IpmiError::Failed {
+            completion_code: CompletionErrorCode::CommandSpecific(0x80),
+            ..
+        }) if value != 0 => Ok(false),
+        // Commit Write is optional even on controllers with Set In Progress.
+        Err(IpmiError::Failed {
+            completion_code: CompletionErrorCode::InvalidDataFieldInRequest,
+            ..
+        }) if value == 2 => Ok(false),
+        Err(IpmiError::Failed {
+            completion_code: CompletionErrorCode::CommandSpecific(0x81),
+            ..
+        }) => Err("another LAN update is in progress (0x81)".into()),
+        Err(error) => Err(format!("Set In Progress failed: {error:?}")),
+    }
 }
 
 fn ensure_lan_channel(conn: &mut Conn, channel: Channel) -> Result<(), String> {
@@ -482,6 +502,72 @@ fn hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn vlan_update() -> LanSetArgs {
+        LanSetArgs {
+            channel: 1,
+            source: None,
+            ip: None,
+            netmask: None,
+            gateway: None,
+            gateway_mac: None,
+            vlan_id: Some(100),
+            vlan_priority: None,
+            yes: true,
+        }
+    }
+
+    #[test]
+    fn conflicts_and_transport_errors_send_no_settings_or_release() {
+        let args = vlan_update();
+        for reply in [&[0x81][..], &[0xc0], &[]] {
+            crate::conn::mock::run(
+                &[
+                    (&[6, 0x42, 1], &[0, 1, 4, 1, 0x80, 0x57, 1, 0, 0, 0]),
+                    (&[12, 1, 1, 0, 1], reply),
+                ],
+                |conn| assert!(set(conn, &args).is_err()),
+            );
+        }
+        crate::conn::mock::run(
+            &[
+                (&[6, 0x42, 1], &[0, 1, 4, 1, 0x80, 0x57, 1, 0, 0, 0]),
+                (&[12, 1, 1, 0, 1], &[0x80]),
+                (&[12, 1, 1, 20, 100, 0x80], &[0]),
+                (&[12, 2, 1, 20, 0, 0], &[0, 0x11, 100, 0x80]),
+            ],
+            |conn| set(conn, &args).unwrap(),
+        );
+    }
+
+    #[test]
+    fn acquired_marker_is_released_after_write_or_commit_failure() {
+        let args = vlan_update();
+        crate::conn::mock::run(
+            &[
+                (&[6, 0x42, 1], &[0, 1, 4, 1, 0x80, 0x57, 1, 0, 0, 0]),
+                (&[12, 1, 1, 0, 1], &[0]),
+                (&[12, 1, 1, 20, 100, 0x80], &[0xc0]),
+                (&[12, 1, 1, 0, 0], &[0]),
+            ],
+            |conn| assert!(set(conn, &args).is_err()),
+        );
+        // Commit Write may be unsupported (CCh). A transport failure
+        // or busy reply still fails the update even if readback matches.
+        for (commit, ok) in [(&[0xcc][..], true), (&[0xc0], false), (&[], false)] {
+            crate::conn::mock::run(
+                &[
+                    (&[6, 0x42, 1], &[0, 1, 4, 1, 0x80, 0x57, 1, 0, 0, 0]),
+                    (&[12, 1, 1, 0, 1], &[0]),
+                    (&[12, 1, 1, 20, 100, 0x80], &[0]),
+                    (&[12, 1, 1, 0, 2], commit),
+                    (&[12, 1, 1, 0, 0], &[0]),
+                    (&[12, 2, 1, 20, 0, 0], &[0, 0x11, 100, 0x80]),
+                ],
+                |conn| assert_eq!(set(conn, &args).is_ok(), ok),
+            );
+        }
+    }
 
     #[test]
     fn parses_mac_addresses() {

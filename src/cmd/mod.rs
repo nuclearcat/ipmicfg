@@ -14,6 +14,7 @@ pub mod raw;
 pub mod sel;
 pub mod sensors;
 pub mod status;
+mod timestamp;
 pub mod user;
 
 use ipmi_rs::app::{DeviceId, GetDeviceId};
@@ -46,9 +47,9 @@ pub fn chassis_status(conn: &mut Conn) -> Result<ChassisStatus, String> {
             resp.cc()
         ));
     }
-    let d = resp.data();
-    let b0 = d.first().copied().unwrap_or(0);
-    let b2 = d.get(2).copied().unwrap_or(0);
+    let &[b0, _, b2, ..] = resp.data() else {
+        return Err("Get Chassis Status returned a short response".into());
+    };
     Ok(ChassisStatus {
         power_on: b0 & 0x01 != 0,
         power_overload: b0 & 0x02 != 0,
@@ -97,19 +98,12 @@ pub fn manufacturer_name(id: u32) -> Option<&'static str> {
     Some(match id {
         0x000002 => "IBM",
         0x000009 => "Cisco",
-        0x00168B => "Cisco",
+        cisco::UCS_MANUFACTURER_ID => "Cisco",
         0x00000B => "HP",
-        0x00000E => "Fujitsu Siemens",
-        0x000028 => "Dell",
         DELL_IANA => "Dell",
-        0x00005D => "ASUS",
-        0x0000B0 => "Lenovo",
-        0x000137 | fujitsu::IRMC_IANA => "Fujitsu",
+        fujitsu::IRMC_IANA => "Fujitsu",
         0x000157 => "Intel",
-        0x0001AD => "Gigabyte",
-        0x00019C => "Tyan",
         0x002A7C => "Supermicro",
-        0x00A2B7 => "Quanta",
         _ => return None,
     })
 }
@@ -124,4 +118,25 @@ pub fn confirm(prompt: &str) -> bool {
         return false;
     }
     matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_uses_registered_vendor_ids() {
+        for id in [14, 40, 93, 176, 311, 412, 429, 41655] {
+            assert_eq!(manufacturer_name(id), None);
+        }
+        assert_eq!(manufacturer_name(674), Some("Dell"));
+        assert_eq!(manufacturer_name(10368), Some("Fujitsu"));
+    }
+
+    #[test]
+    fn rejects_incomplete_chassis_status() {
+        crate::conn::mock::run(&[(&[0, 1], &[0, 0, 0])], |conn| {
+            assert!(chassis_status(conn).is_err());
+        });
+    }
 }

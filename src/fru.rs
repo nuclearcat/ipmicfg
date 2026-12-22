@@ -15,6 +15,7 @@ const CMD_READ_FRU_DATA: u8 = 0x11;
 /// Decoded contents of a single FRU device.
 #[derive(Default)]
 pub struct Fru {
+    pub warnings: Vec<String>,
     pub chassis: ChassisInfo,
     pub board: BoardInfo,
     pub product: ProductInfo,
@@ -99,41 +100,9 @@ pub fn read_decoded_at(
     target: Option<FruTarget>,
 ) -> Result<Fru, String> {
     let (size, access_unit) = area_size(conn, fru_id, target)?;
-    if size < 8 {
-        return Err(format!("FRU area is too small ({size} bytes)"));
-    }
-    let header = read_range(conn, fru_id, 0, 8, access_unit, target)?;
-    if header.len() < 8 || header[0] != 0x01 {
-        return Ok(Fru::default());
-    }
-
-    let mut image = vec![0u8; size];
-    image[..8].copy_from_slice(&header[..8]);
-    for offset in standard_area_offsets(&header, size) {
-        let prefix = read_range(conn, fru_id, offset, 2, access_unit, target)?;
-        if prefix.len() < 2 {
-            continue;
-        }
-        let length = prefix[1] as usize * 8;
-        if length < 8 || offset + length > size {
-            continue;
-        }
-        let area = read_range(conn, fru_id, offset, length, access_unit, target)?;
-        let end = offset + area.len().min(length);
-        image[offset..end].copy_from_slice(&area[..end - offset]);
-    }
-    Ok(parse_image(&image))
-}
-
-fn standard_area_offsets(header: &[u8], size: usize) -> Vec<usize> {
-    if header.len() < 8 || header[0] != 0x01 {
-        return Vec::new();
-    }
-    [2usize, 3, 4]
-        .into_iter()
-        .map(|index| header[index] as usize * 8)
-        .filter(|offset| *offset != 0 && offset.saturating_add(2) <= size)
-        .collect()
+    read_standard_areas(size, |offset, length| {
+        read_range(conn, fru_id, offset, length, access_unit, target)
+    })
 }
 
 /// Get the size of a FRU inventory area, in bytes.
@@ -142,6 +111,9 @@ fn area_size(
     fru_id: u8,
     target: Option<FruTarget>,
 ) -> Result<(usize, usize), String> {
+    if fru_id == 0xff {
+        return Err("FRU device ID 255 is reserved".into());
+    }
     let resp = send(conn, target, CMD_GET_FRU_AREA_INFO, vec![fru_id])
         .map_err(|e| format!("Get FRU Area Info failed: {e}"))?;
     if resp.cc() != 0 {
@@ -151,14 +123,10 @@ fn area_size(
         ));
     }
     let data = resp.data();
-    if data.len() < 2 {
+    if data.len() < 3 {
         return Err("Get FRU Area Info: short response".to_string());
     }
-    let units = if data.get(2).is_some_and(|value| value & 0x01 != 0) {
-        2
-    } else {
-        1
-    };
+    let units = if data[2] & 0x01 != 0 { 2 } else { 1 };
     Ok((u16::from_le_bytes([data[0], data[1]]) as usize, units))
 }
 
@@ -186,6 +154,7 @@ fn read_range(
 
     while offset < end {
         let req = fru_read_request(fru_id, offset, end - offset, access_unit, CHUNK);
+        let requested = req[3];
         let resp = send(conn, target, CMD_READ_FRU_DATA, req)
             .map_err(|e| format!("Read FRU Data failed at offset {offset}: {e}"))?;
         if resp.cc() != 0 {
@@ -194,10 +163,8 @@ fn read_range(
                 resp.cc()
             ));
         }
-        let bytes = fru_returned_bytes(resp.data(), access_unit);
-        if bytes.is_empty() {
-            break;
-        }
+        let bytes = fru_returned_bytes(resp.data(), access_unit, requested)
+            .map_err(|e| format!("Read FRU Data at offset {offset}: {e}"))?;
         let take = bytes.len().min(end - offset);
         out.extend_from_slice(&bytes[..take]);
         offset += take;
@@ -208,9 +175,7 @@ fn read_range(
 
 /// Build a Read FRU Data request payload.
 ///
-/// Per IPMI 2.0 §34.2, both the offset and the count to read are in bytes or
-/// 16-bit words depending on the device's access unit from Get FRU Inventory
-/// Area Info.
+/// Scale the byte offset and request size to the device's access unit.
 fn fru_read_request(
     fru_id: u8,
     offset: usize,
@@ -225,20 +190,21 @@ fn fru_read_request(
     vec![fru_id, (off & 0xFF) as u8, (off >> 8) as u8, want_units]
 }
 
-/// Extract the payload bytes from a Read FRU Data response.
-///
-/// The leading count byte is in `access_unit`s (bytes or words); in word mode
-/// only complete words are accepted so the caller's byte offset stays aligned.
-fn fru_returned_bytes(data: &[u8], access_unit: usize) -> &[u8] {
-    let Some((&returned_units, bytes)) = data.split_first() else {
-        return &[];
+/// The returned count must describe complete access units. A controller can
+/// return fewer units than requested, but must make progress on every read.
+fn fru_returned_bytes(data: &[u8], unit: usize, requested: u8) -> Result<&[u8], String> {
+    let Some((&count, payload)) = data.split_first() else {
+        return Err("missing count".into());
     };
-    let access_unit = access_unit.max(1);
-    let returned_bytes = (returned_units as usize)
-        .saturating_mul(access_unit)
-        .min(bytes.len());
-    let aligned_bytes = (returned_bytes / access_unit) * access_unit;
-    &bytes[..aligned_bytes]
+    if count == 0 || count > requested {
+        return Err(format!(
+            "invalid count {count} for {requested} requested units"
+        ));
+    }
+    let length = usize::from(count) * unit;
+    payload
+        .get(..length)
+        .ok_or_else(|| format!("short response ({} of {length} bytes)", payload.len()))
 }
 
 fn send(
@@ -260,129 +226,184 @@ fn send(
     }
 }
 
-/// Parse a complete FRU image into structured fields.
-pub fn parse_image(data: &[u8]) -> Fru {
-    let mut fru = Fru::default();
-    if data.len() < 8 || data[0] != 0x01 {
-        return fru;
-    }
-
-    let area_slice = |idx: usize| -> Option<&[u8]> {
-        let off = *data.get(idx)? as usize * 8;
-        if off == 0 || off.saturating_add(2) > data.len() {
-            return None;
-        }
-        let len = data[off + 1] as usize * 8;
-        if len < 8 {
-            return None;
-        }
-        let end = off.saturating_add(len).min(data.len());
-        Some(&data[off..end])
-    };
-
-    if let Some(area) = area_slice(2) {
-        fru.chassis = parse_chassis(area);
-    }
-    if let Some(area) = area_slice(3) {
-        fru.board = parse_board(area);
-    }
-    if let Some(area) = area_slice(4) {
-        fru.product = parse_product(area);
-    }
-
-    fru
+/// The same validation applies to a raw export and a sparse device read.
+pub fn parse_image(data: &[u8]) -> Result<Fru, String> {
+    read_standard_areas(data.len(), |start, len| {
+        data.get(start..start + len)
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| "short FRU image".into())
+    })
 }
 
-fn parse_chassis(area: &[u8]) -> ChassisInfo {
-    let mut info = ChassisInfo::default();
-    if area.len() < 3 {
-        return info;
+fn validate(data: &[u8]) -> Result<(), String> {
+    if data.first() != Some(&1) {
+        return Err("unsupported format version".into());
     }
+    if data.iter().copied().fold(0u8, u8::wrapping_add) != 0 {
+        return Err("checksum mismatch".into());
+    }
+    Ok(())
+}
+
+fn read_standard_areas(
+    size: usize,
+    mut read: impl FnMut(usize, usize) -> Result<Vec<u8>, String>,
+) -> Result<Fru, String> {
+    if size < 8 {
+        return Err(format!("FRU area is too small ({size} bytes)"));
+    }
+    let header: [u8; 8] = read(0, 8)?
+        .try_into()
+        .map_err(|_| "short FRU common header")?;
+    validate(&header).map_err(|e| format!("FRU common header: {e}"))?;
+    let mut fru = Fru::default();
+    for (index, name) in [(2, "chassis"), (3, "board"), (4, "product")] {
+        let block = header[index];
+        if block == 0 {
+            continue;
+        }
+        let result =
+            read_area(block, &header[1..=5], size, &mut read).and_then(|data| match index {
+                2 => parse_chassis(&data).map(|info| fru.chassis = info),
+                3 => parse_board(&data).map(|info| fru.board = info),
+                4 => parse_product(&data).map(|info| fru.product = info),
+                _ => unreachable!(),
+            });
+        // A damaged area should not prevent display of independent, valid areas.
+        if let Err(e) = result {
+            fru.warnings.push(format!("FRU {name} area: {e}"));
+        }
+    }
+    Ok(fru)
+}
+
+/// Bound the read by the next area (including internal-use and multirecord)
+/// or device end. Only expose the bytes preceding the verified checksum.
+fn read_area(
+    block: u8,
+    offsets: &[u8],
+    size: usize,
+    read: &mut impl FnMut(usize, usize) -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, String> {
+    let start = usize::from(block) * 8;
+    let limit = offsets
+        .iter()
+        .filter(|&&v| v > block)
+        .fold(size, |limit, &v| limit.min(usize::from(v) * 8));
+    if start + 2 > limit || offsets.iter().filter(|&&v| v == block).count() > 1 {
+        return Err("invalid or duplicate area offset".into());
+    }
+    let prefix: [u8; 2] = read(start, 2)?
+        .try_into()
+        .map_err(|_| "short area header")?;
+    let length = usize::from(prefix[1]) * 8;
+    if length == 0 || start + length > limit {
+        return Err("area length exceeds boundary or is zero".into());
+    }
+    let mut area = read(start, length)?;
+    if area.len() != length || !area.starts_with(&prefix) {
+        return Err("incomplete or changed area".into());
+    }
+    validate(&area)?;
+    area.pop();
+    Ok(area)
+}
+
+fn parse_chassis(area: &[u8]) -> Result<ChassisInfo, String> {
+    let [part_number, serial] = fields(&area[3..], 0, &[])?;
     let code = area[2];
     let mut ty = chassis_type_name(code)
         .map(String::from)
         .unwrap_or_else(|| format!("Unknown (0x{code:02X})"));
-    // 0x01 "Other" and 0x02 "Unknown" are the SMBIOS placeholders a vendor
-    // leaves when it never programs a real enclosure type.
     if matches!(code, 0x01 | 0x02) {
         ty.push_str(&crate::ui::dim(" — not set by vendor"));
     }
-    info.chassis_type = Some(ty);
-    let mut idx = 3;
-    info.part_number = next_field(area, &mut idx);
-    info.serial = next_field(area, &mut idx);
-    info
+    Ok(ChassisInfo {
+        chassis_type: Some(ty),
+        part_number,
+        serial,
+    })
 }
 
-fn parse_board(area: &[u8]) -> BoardInfo {
-    let mut info = BoardInfo::default();
-    if area.len() < 6 {
-        return info;
-    }
+fn parse_board(area: &[u8]) -> Result<BoardInfo, String> {
     let minutes = u32::from_le_bytes([area[3], area[4], area[5], 0]);
-    info.mfg_date = format_mfg_date(minutes);
-    let mut idx = 6;
-    info.manufacturer = next_field(area, &mut idx);
-    info.product_name = next_field(area, &mut idx);
-    info.serial = next_field(area, &mut idx);
-    info.part_number = next_field(area, &mut idx);
-    info
+    // Board serial number and FRU file ID are always encoded as English.
+    let [manufacturer, product_name, serial, part_number, _] =
+        fields(&area[6..], area[2], &[2, 4])?;
+    Ok(BoardInfo {
+        mfg_date: format_mfg_date(minutes),
+        manufacturer,
+        product_name,
+        serial,
+        part_number,
+    })
 }
 
-fn parse_product(area: &[u8]) -> ProductInfo {
-    let mut info = ProductInfo::default();
-    if area.len() < 3 {
-        return info;
-    }
-    let mut idx = 3;
-    info.manufacturer = next_field(area, &mut idx);
-    info.product_name = next_field(area, &mut idx);
-    info.part_number = next_field(area, &mut idx);
-    info.version = next_field(area, &mut idx);
-    info.serial = next_field(area, &mut idx);
-    info.asset_tag = next_field(area, &mut idx);
-    info
+fn parse_product(area: &[u8]) -> Result<ProductInfo, String> {
+    let [manufacturer, product_name, part_number, version, serial, asset_tag, _] =
+        fields(&area[3..], area[2], &[4])?;
+    Ok(ProductInfo {
+        manufacturer,
+        product_name,
+        part_number,
+        version,
+        serial,
+        asset_tag,
+    })
 }
 
-/// Decode one type/length field starting at `*idx`, advancing `*idx` past it.
-/// Returns `None` at the end-of-fields marker (0xC1) or when out of data.
-fn next_field(area: &[u8], idx: &mut usize) -> Option<String> {
-    let type_length = *area.get(*idx)?;
-    if type_length == 0xC1 {
-        return None;
+/// Read the predefined fields, then validate the boundaries of any custom
+/// fields up to the required C1h terminator (FRU §§5, 10–13).
+fn fields<const N: usize>(
+    mut data: &[u8],
+    language: u8,
+    english_fields: &[usize],
+) -> Result<[Option<String>; N], String> {
+    let mut out = std::array::from_fn(|_| None);
+    let mut index = 0;
+    while let Some((&tl, rest)) = data.split_first() {
+        if tl == 0xc1 {
+            if index < N {
+                return Err("missing predefined fields".into());
+            }
+            return Ok(out);
+        }
+        let (bytes, tail) = rest
+            .split_at_checked(usize::from(tl & 0x3f))
+            .ok_or("field extends past area")?;
+        if let Some(field) = out.get_mut(index) {
+            let unicode = !matches!(language, 0 | 25) && !english_fields.contains(&index);
+            let decoded = match tl >> 6 {
+                3 if unicode => {
+                    let (pairs, remainder) = bytes.as_chunks::<2>();
+                    if !remainder.is_empty() {
+                        return Err("odd-length Unicode field".into());
+                    }
+                    let units = pairs.iter().copied().map(u16::from_le_bytes);
+                    char::decode_utf16(units)
+                        .collect::<Result<String, _>>()
+                        .map_err(|_| "invalid Unicode field")?
+                }
+                3 => bytes.iter().copied().map(char::from).collect(),
+                2 => decode_6bit_ascii(bytes),
+                1 => decode_bcd_plus(bytes),
+                _ => bytes
+                    .iter()
+                    .map(|b| format!("{b:02X}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            };
+            let text = decoded.trim();
+            *field = (!text.is_empty()).then(|| text.to_owned());
+        }
+        data = tail;
+        index += 1;
     }
-    let ty = (type_length >> 6) & 0x03;
-    let len = (type_length & 0x3F) as usize;
-    let start = *idx + 1;
-    let end = start + len;
-    let bytes = area.get(start..end)?;
-    *idx = end;
-
-    if len == 0 {
-        return Some(String::new());
-    }
-
-    let decoded = match ty {
-        0b11 => bytes.iter().map(|&b| b as char).collect::<String>(), // 8-bit ASCII / Latin-1
-        0b10 => decode_6bit_ascii(bytes),
-        0b01 => decode_bcd_plus(bytes),
-        _ => bytes
-            .iter()
-            .map(|b| format!("{b:02X}"))
-            .collect::<Vec<_>>()
-            .join(" "),
-    };
-
-    let trimmed = decoded.trim().to_string();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed)
-    }
+    Err("missing end-of-fields marker".into())
 }
 
 /// Decode 6-bit packed ASCII (4 characters per 3 bytes).
-fn decode_6bit_ascii(bytes: &[u8]) -> String {
+pub(crate) fn decode_6bit_ascii(bytes: &[u8]) -> String {
     let mut out = String::new();
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as u32;
@@ -420,38 +441,19 @@ fn decode_bcd_plus(bytes: &[u8]) -> String {
     out
 }
 
-/// FRU board manufacturing dates are minutes since 1996-01-01 00:00 UTC.
+/// FRU table 11-1 counts minutes from the start of 1996. Zero is unspecified.
 fn format_mfg_date(minutes: u32) -> Option<String> {
     if minutes == 0 {
         return None;
     }
-    // Days since 1996-01-01, plus leftover minutes.
-    let total_minutes = minutes as i64;
-    let days = total_minutes / (24 * 60);
-    let min_of_day = total_minutes % (24 * 60);
-    let hour = min_of_day / 60;
-    let minute = min_of_day % 60;
-
-    // 1996-01-01 is 9497 days after the 1970-01-01 unix epoch.
-    let epoch_days = days + 9497;
-    let (y, m, d) = civil_from_days(epoch_days);
-    Some(format!("{y:04}-{m:02}-{d:02} {hour:02}:{minute:02}"))
-}
-
-/// Convert days-since-unix-epoch into a (year, month, day) civil date.
-/// Algorithm from Howard Hinnant's `civil_from_days`.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m, d)
+    let epoch = time::Date::from_calendar_date(1996, time::Month::January, 1).unwrap();
+    let date = epoch.midnight() + time::Duration::minutes(i64::from(minutes));
+    Some(format!(
+        "{} {:02}:{:02}",
+        date.date(),
+        date.hour(),
+        date.minute()
+    ))
 }
 
 /// SMBIOS / FRU chassis type codes (subset of the common values).
@@ -484,12 +486,96 @@ fn chassis_type_name(code: u8) -> Option<&'static str> {
 mod tests {
     use super::*;
 
+    fn checksum(data: &mut [u8]) {
+        let (sum, body) = data.split_last_mut().unwrap();
+        *sum = body.iter().copied().fold(0u8, u8::wrapping_sub);
+    }
+
+    fn sample() -> Vec<u8> {
+        let mut image = vec![1, 0, 1, 0, 2, 0, 0, 0];
+        checksum(&mut image);
+        image.extend([1, 1, 0x17, 0, 0, 0xc1, 0, 0]);
+        checksum(&mut image[8..]);
+        image.extend([
+            1, 3, 53, 0xc4, 0xe5, 0x65, 0x2c, 0x67, 0, 0, 0, 0xc4, b'S', b'N', b'4', b'2', 0, 0,
+            0xc1,
+        ]);
+        image.resize(40, 0);
+        checksum(&mut image[16..]);
+        image
+    }
+
     #[test]
-    fn selects_only_referenced_standard_areas() {
-        let header = [0x01, 0, 1, 3, 5, 0, 0, 0];
-        assert_eq!(standard_area_offsets(&header, 128), [8, 24, 40]);
-        assert!(standard_area_offsets(&[0; 8], 128).is_empty());
-        assert_eq!(standard_area_offsets(&header, 25), [8]);
+    fn reads_only_referenced_standard_areas() {
+        let mut image = sample();
+        image.resize(0x4000, 0);
+        let mut reads = vec![];
+        let fru = read_standard_areas(image.len(), |start, len| {
+            reads.push((start, len));
+            Ok(image[start..start + len].to_vec())
+        })
+        .unwrap();
+        assert_eq!(reads, [(0, 8), (8, 2), (8, 8), (16, 2), (16, 24)]);
+        assert!(fru.warnings.is_empty());
+        assert_eq!(fru.product.manufacturer.as_deref(), Some("日本"));
+        assert_eq!(fru.product.serial.as_deref(), Some("SN42"));
+        assert_eq!(
+            fru.chassis.chassis_type.as_deref(),
+            Some("Rack Mount Chassis")
+        );
+    }
+
+    #[test]
+    fn distinguishes_area_language_from_english_only_fields() {
+        let board = parse_board(&[
+            1, 3, 53, 1, 0, 0, 0xc2, 0xe5, 0x65, 0, 0xc2, b'S', b'N', 0, 0xc3, b'O', b'E', b'M',
+            0xc1,
+        ])
+        .unwrap();
+        assert_eq!(board.manufacturer.as_deref(), Some("日"));
+        assert_eq!(board.serial.as_deref(), Some("SN"));
+        for lang in [0, 25] {
+            let [text] = fields(&[0xc4, b'C', b'a', b'f', 0xe9, 0xc1], lang, &[]).unwrap();
+            assert_eq!(text.as_deref(), Some("Café"));
+        }
+        assert!(fields::<1>(&[0xc3, 0x41, 0, 0x42, 0xc1], 53, &[]).is_err());
+        let [six, bcd] =
+            fields(&[0x83, 0x29, 0xdc, 0xa6, 0x42, 0x11, 0x22, 0xc1], 53, &[]).unwrap();
+        assert_eq!(six.as_deref(), Some("IPMI"));
+        assert_eq!(bcd.as_deref(), Some("1122"));
+    }
+
+    #[test]
+    fn board_dates_start_in_1996_and_include_leap_day() {
+        assert_eq!(format_mfg_date(0), None);
+        for (minutes, expected) in [
+            (1, "1996-01-01 00:01"),
+            (59 * 1440, "1996-02-29 00:00"),
+            (366 * 1440, "1997-01-01 00:00"),
+            (0xffffff, "2027-11-24 20:15"),
+        ] {
+            assert_eq!(format_mfg_date(minutes).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn invalid_header_stops_reads_and_damaged_area_is_isolated() {
+        let mut image = sample();
+        image[7] ^= 1;
+        assert!(read_standard_areas(image.len(), |start, len| {
+            assert_eq!((start, len), (0, 8));
+            Ok(image[..8].to_vec())
+        })
+        .err()
+        .unwrap()
+        .contains("checksum"));
+        image[7] ^= 1;
+        image[15] ^= 1;
+        let fru = parse_image(&image).unwrap();
+        assert_eq!(fru.chassis.chassis_type, None);
+        assert!(fru.warnings[0].contains("checksum"));
+        assert_eq!(fru.product.serial.as_deref(), Some("SN42"));
+        assert!(parse_image(&image[..32]).unwrap().product.serial.is_none());
     }
 
     #[test]
@@ -501,33 +587,72 @@ mod tests {
         assert_eq!(fru_read_request(0, 16, 32, 2, 16), [0, 8, 0, 8]);
 
         // Response count is in words when access_unit == 2.
-        assert_eq!(fru_returned_bytes(&[1, 0x01, 0x04], 2), [0x01, 0x04]);
         assert_eq!(
-            fru_returned_bytes(&[2, 0xAA, 0xBB, 0xCC, 0xDD], 2),
-            [0xAA, 0xBB, 0xCC, 0xDD]
+            fru_returned_bytes(&[1, 0x01, 0x04], 2, 1).unwrap(),
+            [0x01, 0x04]
         );
-        // A truncated trailing odd byte in word mode is not consumed so the
-        // next request offset stays word-aligned.
-        assert_eq!(fru_returned_bytes(&[2, 0xAA, 0xBB, 0xCC], 2), [0xAA, 0xBB]);
+        assert_eq!(
+            fru_returned_bytes(&[2, 0xaa, 0xbb, 0xcc, 0xdd], 2, 8).unwrap(),
+            [0xaa, 0xbb, 0xcc, 0xdd]
+        );
+        assert!(fru_returned_bytes(&[2, 0xaa, 0xbb, 0xcc], 2, 2).is_err());
+        assert!(fru_returned_bytes(&[2, 0xaa, 0xbb], 1, 1).is_err());
+        assert!(fru_returned_bytes(&[0], 1, 16).is_err());
     }
 
     #[test]
-    fn bounds_areas_to_declared_length() {
-        let mut image = vec![0u8; 32];
-        // Common header: version 1, chassis at offset 8 (1 * 8), product at offset 16 (2 * 8).
-        image[0] = 0x01;
-        image[2] = 1;
-        image[4] = 2;
+    fn word_addressed_reads_resume_after_a_partial_transfer() {
+        crate::conn::mock::run(
+            &[
+                (&[10, 0x10, 3], &[0, 10, 0, 1]),
+                (&[10, 0x11, 3, 0, 0, 5], &[0, 2, 1, 2, 3, 4]),
+                (&[10, 0x11, 3, 2, 0, 3], &[0, 3, 5, 6, 7, 8, 9, 10]),
+            ],
+            |conn| {
+                assert_eq!(
+                    read_raw_at(conn, 3, None).unwrap(),
+                    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+                );
+            },
+        );
+    }
 
-        // Chassis area at 8..16 (length = 1 * 8 = 8 bytes), missing 0xC1 terminator:
-        // part_number is "PN" (0xC2, 'P', 'N'), then a bogus type/length byte 0xC8
-        // that claims 8 bytes extending into the product area at 16..24.
-        image[8..16].copy_from_slice(&[0x01, 0x01, 0x17, 0xC2, b'P', b'N', 0xC8, b'X']);
-        image[16..24].copy_from_slice(b"LEAKED!!");
+    #[test]
+    fn rejects_short_info_reserved_id_and_a_stalled_read() {
+        crate::conn::mock::run(
+            &[
+                (&[10, 0x10, 0], &[0, 32, 0]),
+                (&[10, 0x10, 0], &[0, 32, 0, 0]),
+                (&[10, 0x11, 0, 0, 0, 16], &[0, 2, 1, 2]),
+                (&[10, 0x11, 0, 2, 0, 16], &[0, 0]),
+            ],
+            |conn| {
+                assert!(read_raw_at(conn, 0xff, None)
+                    .unwrap_err()
+                    .contains("reserved"));
+                assert!(read_raw_at(conn, 0, None).unwrap_err().contains("short"));
+                assert!(read_raw_at(conn, 0, None).unwrap_err().contains("offset 2"));
+            },
+        );
+    }
 
-        let fru = parse_image(&image);
-        assert_eq!(fru.chassis.part_number.as_deref(), Some("PN"));
-        assert_eq!(fru.chassis.serial, None);
+    #[test]
+    fn fields_cannot_consume_a_checksum_or_neighbouring_area() {
+        for invalid in [
+            [1, 1, 0x17, 0xc2, b'P', b'N', 0xc8, 0], // missing terminator and overlong field
+            [1, 1, 0x17, 0, 0, 0, 0, 0],             // missing terminator
+            [1, 2, 0x17, 0, 0, 0xc1, 0, 0],          // declared length overlaps product
+            [1, 1, 0x17, 0, 0xc1, 0, 0, 0],          // missing serial field
+            [2, 1, 0x17, 0, 0, 0xc1, 0, 0],          // unsupported version
+        ] {
+            let mut image = sample();
+            image[8..16].copy_from_slice(&invalid);
+            checksum(&mut image[8..16]);
+            let fru = parse_image(&image).unwrap();
+            assert_eq!(fru.warnings.len(), 1);
+            assert_eq!(fru.chassis.part_number, None);
+            assert_eq!(fru.product.serial.as_deref(), Some("SN42"));
+        }
     }
 
     #[test]

@@ -242,8 +242,61 @@ fn oem_errors_dont_masquerade_as_zero_watts_or_an_active_cap() {
 fn integer_units_and_bmc_times() {
     assert_eq!(amps(9), "0.9 A");
     assert_eq!(amps(105), "10.5 A");
-    assert_eq!(timestamp(0), "unknown");
+    assert_eq!(timestamp(0), "0s relative");
     assert_eq!(timestamp(u32::MAX), "unknown");
     assert_eq!(timestamp(17), "17s relative");
-    assert_eq!(timestamp(0x80000000), "2038-01-19T03:14:08Z");
+    assert_eq!(timestamp(0x80000000), "2038-01-19T03:14:08 (BMC local)");
+}
+
+#[test]
+fn routes_only_power_commands_to_the_discovered_controller() {
+    use ipmi_rs::connection::{Address, Channel, LogicalUnit, RequestTargetAddress};
+
+    let sample = [&[0][..], &SAMPLE].concat();
+    let mut history = sample.clone();
+    history[14..18].copy_from_slice(&7u32.to_le_bytes());
+    let targets = crate::conn::mock::run(
+        &[
+            (&[0x2c, 1, 0xdc, 3], &[0, 0xdc, 1, 1, 2, 0x22, 0x11]),
+            (&[0x2c, 2, 0xdc, 1, 0, 0], &sample),
+            (&[0x2c, 1, 0xdc, 5], &[0, 0xdc, 1, 1, 2, 1, 0xc7]),
+            (&[0x2c, 2, 0xdc, 2, 0xc7, 0], &history),
+            (&[0x2c, 3, 0xdc, 0, 0], &[0x80]),
+        ],
+        |conn| run(conn, View::All, PowerSource { dcmi: true }, None).unwrap(),
+    );
+    let bmc = RequestTargetAddress::Bmc(LogicalUnit::Zero);
+    let satellite =
+        RequestTargetAddress::BmcOrIpmb(Address(0x22), Channel::new(1).unwrap(), LogicalUnit::Zero);
+    assert_eq!(targets, [bmc, satellite, bmc, satellite, satellite]);
+}
+
+#[test]
+fn unsupported_discovery_and_explicit_primary_use_the_bmc() {
+    use ipmi_rs::connection::{LogicalUnit, RequestTargetAddress};
+    for caps in [&[0xc1][..], &[0, 0xdc, 1, 1, 2, 0x20, 1]] {
+        let targets = crate::conn::mock::run(
+            &[
+                (&[0x2c, 1, 0xdc, 3], caps),
+                (&[0x2c, 3, 0xdc, 0, 0], &[0x80]),
+            ],
+            |conn| run(conn, View::Budget, PowerSource { dcmi: true }, None).unwrap(),
+        );
+        assert_eq!(targets, [RequestTargetAddress::Bmc(LogicalUnit::Zero); 2]);
+    }
+}
+
+#[test]
+fn invalid_controller_details_never_fall_through_to_a_primary_read() {
+    for caps in [
+        &[0, 0xdc, 1, 1, 2, 0x22][..],
+        &[0, 0xaa, 1, 1, 2, 0x22, 1],
+        &[0, 0xdc, 1, 1, 2, 0x22, 0xc1],
+        &[0, 0xdc, 1, 1, 2, 0x23, 1],
+        &[0xc0],
+    ] {
+        crate::conn::mock::run(&[(&[0x2c, 1, 0xdc, 3], caps)], |conn| {
+            assert!(run(conn, View::Consumption, PowerSource { dcmi: true }, None).is_err());
+        });
+    }
 }

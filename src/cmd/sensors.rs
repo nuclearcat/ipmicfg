@@ -1,13 +1,12 @@
 //! `sensors` — read and display analog and discrete sensor health.
 
+mod reading;
+
 use std::io::IsTerminal;
 
 use ipmi_rs::connection::{Address, Channel, NetFn};
 use ipmi_rs::storage::sdr::event_reading_type_code::EventReadingTypeCodes;
-use ipmi_rs::storage::sdr::record::{
-    FullSensorRecord, IdentifiableSensor, InstancedSensor, RecordContents, SensorKey,
-    SensorRecordCommon,
-};
+use ipmi_rs::storage::sdr::record::{RecordContents, SensorKey, SensorRecordCommon};
 use ipmi_rs::storage::sdr::{EventData, SensorType};
 use ipmi_rs::storage::sel::{
     Entry, EventDirection, EventGenerator, EventMessageRevision, RecordId,
@@ -16,6 +15,7 @@ use ipmi_rs::storage::sel::{
 use crate::cli::{SelSeverity, SensorState, SensorsArgs};
 use crate::cmd::{bmc_manufacturer_id, cisco, sel};
 use crate::conn::Conn;
+use crate::sdr::Sdr;
 use crate::ui::{self, Align, Cell, Status, Table};
 
 const CMD_GET_SENSOR_READING: u8 = 0x2D;
@@ -23,7 +23,7 @@ const CMD_GET_SENSOR_THRESHOLDS: u8 = 0x27;
 
 pub fn run(conn: &mut Conn, args: &SensorsArgs) -> Result<(), String> {
     loop {
-        render_filtered(conn, args, |_| true)?;
+        render_filtered(conn, args, |_, _| true)?;
         let Some(seconds) = args.watch else {
             return Ok(());
         };
@@ -40,15 +40,20 @@ pub fn run(conn: &mut Conn, args: &SensorsArgs) -> Result<(), String> {
 pub(super) fn render_filtered(
     conn: &mut Conn,
     args: &SensorsArgs,
-    include: impl Fn(&SensorRecordCommon) -> bool,
+    include: impl Fn(&SensorRecordCommon, &str) -> bool,
 ) -> Result<Counts, String> {
     let interactive = std::io::stderr().is_terminal();
     if interactive {
         eprintln!("Reading SDR repository...");
     }
     let mut records = conn.collect_sdrs()?;
-    records.retain(|record| matches_sensor_record(&record.contents, &include));
-    let sensor_count = records.len();
+    records.retain(|record| {
+        matches_sensor_record(&record.contents, |common| include(common, &record.name))
+    });
+    let sensor_count: usize = records
+        .iter()
+        .map(|r| usize::from(r.instance_count()))
+        .sum();
     if interactive {
         eprintln!(
             "Reading {sensor_count} sensors (individual BMC timeouts may delay completion)..."
@@ -81,79 +86,17 @@ pub(super) fn render_filtered(
     let manufacturer_id = bmc_manufacturer_id(conn);
 
     for record in &records {
-        match &record.contents {
-            RecordContents::FullSensor(full) => {
-                let ty = full.ty().to_string();
-                let name = full.id_string().to_string();
-                if !matches_text(args, &ty, &name) {
-                    continue;
-                }
-
-                if !is_threshold(full.event_reading_type_codes()) {
-                    add_discrete(
-                        conn,
-                        args,
-                        &mut discrete,
-                        &mut hidden_discrete,
-                        &mut counts,
-                        manufacturer_id,
-                        DiscreteSensor {
-                            ty: *full.ty(),
-                            type_name: ty,
-                            name,
-                            event_code: *full.event_reading_type_codes(),
-                            key: full.key_data(),
-                        },
-                    );
-                    continue;
-                }
-
-                verbose_read(args, &ty, &name, "threshold");
-                let reading = read_analog(conn, full);
-                if let Err(error) = &reading {
-                    if args.verbose {
-                        eprintln!("{} {name}: {error}", ui::yellow("warning:"));
-                    }
-                }
-                let (text, status) = match reading {
-                    Ok((text, status)) => (text, status),
-                    Err(_) => ("n/a".to_string(), Status::Unknown),
-                };
-                counts.tally(status);
-                if !matches_state(args, status) {
-                    continue;
-                }
-
-                let mut row = vec![
-                    Cell::new(ty),
-                    Cell::new(name),
-                    Cell::colored(text.clone(), colorize(&text, status)),
-                    Cell::colored(state_label(status), status.badge()),
-                ];
-                if args.thresholds {
-                    let thresholds = match read_thresholds(conn, full) {
-                        Ok(value) => value,
-                        Err(error) => {
-                            if args.verbose {
-                                eprintln!(
-                                    "{} {} thresholds: {error}",
-                                    ui::yellow("warning:"),
-                                    full.id_string()
-                                );
-                            }
-                            "n/a".to_string()
-                        }
-                    };
-                    row.push(Cell::new(thresholds));
-                }
-                analog.row(row);
+        let Some(common) = record.contents.common_data() else {
+            continue;
+        };
+        for (key, name) in record.instances() {
+            let ty = common.ty.to_string();
+            if !matches_text(args, &ty, &name) {
+                continue;
             }
-            RecordContents::CompactSensor(sensor) => {
-                let ty = sensor.ty().to_string();
-                let name = sensor.id_string().to_string();
-                if !matches_text(args, &ty, &name) {
-                    continue;
-                }
+            if !is_threshold(&common.event_reading_type_code)
+                || record.contents.full_sensor().is_none()
+            {
                 add_discrete(
                     conn,
                     args,
@@ -162,17 +105,56 @@ pub(super) fn render_filtered(
                     &mut counts,
                     manufacturer_id,
                     DiscreteSensor {
-                        ty: *sensor.ty(),
+                        common,
                         type_name: ty,
                         name,
-                        event_code: *sensor.event_reading_type_codes(),
-                        key: sensor.key_data(),
+                        key: &key,
                     },
                 );
+                continue;
             }
-            // Event-Only records (SDR type 03h, IPMI 2.0 §43.3) exist only to
-            // label SEL events and do not support Get Sensor Reading.
-            _ => {}
+            verbose_read(args, &ty, &name, "threshold");
+            let (text, status) = match threshold_sample(conn, &key) {
+                Ok(ThresholdSample::Reading(raw, status)) => {
+                    (reading::display(conn, record, raw), status)
+                }
+                Ok(ThresholdSample::Unavailable(Unavailable::ScanningDisabled)) => {
+                    ("scanning disabled".to_string(), Status::Unknown)
+                }
+                Ok(ThresholdSample::Unavailable(Unavailable::NoReading)) => {
+                    ("unavailable".to_string(), Status::Unknown)
+                }
+                Err(error) => {
+                    if args.verbose {
+                        eprintln!("{} {name}: {error}", ui::yellow("warning:"));
+                    }
+                    ("n/a".to_string(), Status::Unknown)
+                }
+            };
+            counts.tally(status);
+            if !matches_state(args, status) {
+                continue;
+            }
+            let mut row = vec![
+                Cell::new(ty),
+                Cell::new(name),
+                Cell::colored(text.clone(), colorize(&text, status)),
+                Cell::colored(state_label(status), status.badge()),
+            ];
+            if args.thresholds {
+                let thresholds = read_thresholds(conn, record, &key).unwrap_or_else(|error| {
+                    if args.verbose {
+                        eprintln!(
+                            "{} {} thresholds: {error}",
+                            ui::yellow("warning:"),
+                            record.name
+                        );
+                    }
+                    "n/a".to_string()
+                });
+                row.push(Cell::new(thresholds));
+            }
+            analog.row(row);
         }
     }
 
@@ -206,10 +188,9 @@ pub(super) fn render_filtered(
 }
 
 struct DiscreteSensor<'a> {
-    ty: SensorType,
+    common: &'a SensorRecordCommon,
     type_name: String,
     name: String,
-    event_code: EventReadingTypeCodes,
     key: &'a SensorKey,
 }
 
@@ -223,7 +204,7 @@ fn add_discrete(
     sensor: DiscreteSensor<'_>,
 ) {
     verbose_read(args, &sensor.type_name, &sensor.name, "discrete");
-    let reading = read_discrete(conn, &sensor, manufacturer_id);
+    let reading = read_discrete(conn, sensor.key, sensor.common, manufacturer_id);
     if let Err(error) = &reading {
         if args.verbose {
             eprintln!("{} {}: {error}", ui::yellow("warning:"), sensor.name);
@@ -274,8 +255,13 @@ fn unavailable_reason(flags: u8) -> Option<Unavailable> {
     }
 }
 
-fn read_analog(conn: &mut Conn, full: &FullSensorRecord) -> Result<(String, Status), String> {
-    let response = send_sensor_raw(conn, full.key_data(), CMD_GET_SENSOR_READING)?;
+enum ThresholdSample {
+    Reading(u8, Status),
+    Unavailable(Unavailable),
+}
+
+fn threshold_sample(conn: &mut Conn, key: &SensorKey) -> Result<ThresholdSample, String> {
+    let response = send_sensor_raw(conn, key, CMD_GET_SENSOR_READING, &[])?;
     if response.cc() != 0 {
         return Err(format!("completion code 0x{:02X}", response.cc()));
     }
@@ -283,29 +269,24 @@ fn read_analog(conn: &mut Conn, full: &FullSensorRecord) -> Result<(String, Stat
     if data.len() < 2 {
         return Err("short response".to_string());
     }
-    // Say which of the two it is rather than printing a bare "n/a": a sensor
-    // for hardware that is not installed reads very differently from one whose
-    // first update has not landed yet.
     if let Some(reason) = unavailable_reason(data[1]) {
-        let text = match reason {
-            Unavailable::ScanningDisabled => "scanning disabled",
-            Unavailable::NoReading => "unavailable",
-        };
-        return Ok((text.to_string(), Status::Unknown));
+        return Ok(ThresholdSample::Unavailable(reason));
     }
-    let status = classify_threshold_bits(data.get(2).copied().unwrap_or(0));
-    let text = full
-        .display_reading(data[0])
-        .unwrap_or_else(|| format!("raw 0x{:02X}", data[0]));
-    Ok((text, status))
+    let status = data
+        .get(2)
+        .copied()
+        .map_or(Status::Unknown, classify_threshold_bits);
+    Ok(ThresholdSample::Reading(data[0], status))
 }
 
 fn read_discrete(
     conn: &mut Conn,
-    sensor: &DiscreteSensor<'_>,
+    key: &SensorKey,
+    common: &SensorRecordCommon,
     manufacturer_id: Option<u32>,
 ) -> Result<(Status, String), String> {
-    let response = send_sensor_raw(conn, sensor.key, CMD_GET_SENSOR_READING)?;
+    let event = common.event_reading_type_code;
+    let response = send_sensor_raw(conn, key, CMD_GET_SENSOR_READING, &[])?;
     if response.cc() != 0 {
         return Err(format!("completion code 0x{:02X}", response.cc()));
     }
@@ -321,21 +302,19 @@ fn read_discrete(
         return Ok((Status::Unknown, text.to_string()));
     }
 
-    let raw = u16::from_le_bytes([
-        data.get(2).copied().unwrap_or(0),
-        data.get(3).copied().unwrap_or(0) & 0x7F,
-    ]);
+    let Some(&low) = data.get(2) else {
+        return Ok((Status::Unknown, "state unavailable".into()));
+    };
+    let raw = u16::from_le_bytes([low, data.get(3).copied().unwrap_or(0) & 0x7F]);
     if raw == 0 {
         return Ok((Status::Ok, "none (raw 0x0000)".to_string()));
     }
 
-    if let Some((status, text)) =
-        cisco_led_reading(manufacturer_id, sensor.ty, sensor.event_code, raw)
-    {
+    if let Some((status, text)) = cisco_led_reading(manufacturer_id, common.ty, event, raw) {
         return Ok((status, text));
     }
 
-    if has_unknown_semantics(sensor.event_code) {
+    if has_unknown_semantics(event) {
         return Ok((
             Status::Unknown,
             format!("vendor/unspecified state (raw 0x{raw:04X})"),
@@ -348,10 +327,10 @@ fn read_discrete(
         if raw & (1 << offset) == 0 {
             continue;
         }
-        let description = discrete_description(sensor.ty, sensor.event_code, offset);
+        let description = discrete_description(common.ty, event, offset);
         status = worst(
             status,
-            discrete_state_status(sensor.ty, sensor.event_code, offset, &description),
+            discrete_state_status(common.ty, event, offset, &description),
         );
         descriptions.push(description);
     }
@@ -552,8 +531,8 @@ fn status_from_description(description: &str) -> Status {
     }
 }
 
-fn read_thresholds(conn: &mut Conn, full: &FullSensorRecord) -> Result<String, String> {
-    let response = send_sensor_raw(conn, full.key_data(), CMD_GET_SENSOR_THRESHOLDS)?;
+fn read_thresholds(conn: &mut Conn, record: &Sdr, key: &SensorKey) -> Result<String, String> {
+    let response = send_sensor_raw(conn, key, CMD_GET_SENSOR_THRESHOLDS, &[])?;
     if response.cc() != 0 {
         return Err(format!("completion code 0x{:02X}", response.cc()));
     }
@@ -573,10 +552,7 @@ fn read_thresholds(conn: &mut Conn, full: &FullSensorRecord) -> Result<String, S
     let values = definitions
         .into_iter()
         .filter(|(bit, _, _)| mask & (1 << bit) != 0)
-        .filter_map(|(_, label, raw)| {
-            full.display_reading(raw)
-                .map(|value| format!("{label}={value}"))
-        })
+        .map(|(_, label, raw)| format!("{label}={}", reading::display(conn, record, raw)))
         .collect::<Vec<_>>();
     Ok(if values.is_empty() {
         "none configured".to_string()
@@ -589,11 +565,14 @@ fn send_sensor_raw(
     conn: &mut Conn,
     key: &SensorKey,
     command: u8,
+    extra: &[u8],
 ) -> Result<ipmi_rs::connection::Response, String> {
+    let mut data = vec![key.sensor_number.get()];
+    data.extend_from_slice(extra);
     conn.send_raw_to(
         NetFn::SensorEvent,
         command,
-        vec![key.sensor_number.get()],
+        data,
         Address(key.owner_id.into()),
         key.owner_channel,
         key.owner_lun,
@@ -674,42 +653,21 @@ pub fn health_summary(conn: &mut Conn) -> Result<Counts, String> {
     // `sensors` shows rather than drifting from it.
     let manufacturer_id = bmc_manufacturer_id(conn);
     for record in &records {
-        match &record.contents {
-            RecordContents::FullSensor(full) => {
-                let status = if is_threshold(full.event_reading_type_codes()) {
-                    read_analog(conn, full)
-                        .map(|(_, status)| status)
-                        .unwrap_or(Status::Unknown)
-                } else {
-                    let item = DiscreteSensor {
-                        ty: *full.ty(),
-                        type_name: String::new(),
-                        name: String::new(),
-                        event_code: *full.event_reading_type_codes(),
-                        key: full.key_data(),
-                    };
-                    read_discrete(conn, &item, manufacturer_id)
-                        .map(|(status, _)| status)
-                        .unwrap_or(Status::Unknown)
-                };
-                counts.tally(status);
-            }
-            RecordContents::CompactSensor(sensor) => {
-                let item = DiscreteSensor {
-                    ty: *sensor.ty(),
-                    type_name: String::new(),
-                    name: String::new(),
-                    event_code: *sensor.event_reading_type_codes(),
-                    key: sensor.key_data(),
-                };
-                counts.tally(
-                    read_discrete(conn, &item, manufacturer_id)
-                        .map(|(status, _)| status)
-                        .unwrap_or(Status::Unknown),
-                );
-            }
-            // Event-Only records (SDR type 03h) cannot be polled via Get Sensor Reading.
-            _ => {}
+        let Some(common) = record.contents.common_data() else {
+            continue;
+        };
+        for (key, _) in record.instances() {
+            let status = if record.contents.full_sensor().is_some()
+                && is_threshold(&common.event_reading_type_code)
+            {
+                threshold_sample(conn, &key).map(|sample| match sample {
+                    ThresholdSample::Reading(_, status) => status,
+                    ThresholdSample::Unavailable(_) => Status::Unknown,
+                })
+            } else {
+                read_discrete(conn, &key, common, manufacturer_id).map(|(status, _)| status)
+            };
+            counts.tally(status.unwrap_or(Status::Unknown));
         }
     }
     Ok(counts)
@@ -785,6 +743,62 @@ fn state_label(status: Status) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_polls_all_shared_sensors_and_counts_the_middle_fault() {
+        // Compact PSU record, sensors 10 through 12. A missing state byte
+        // must not turn into a healthy state mask.
+        let record = [
+            0, 255, 255, 1, 0, 0x51, 2, 30, 0x20, 0, 10, 10, 1, 0x67, 0, 8, 0x6f, 3, 0, 3, 0, 3, 0,
+            0xc0, 0, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0xc3, b'P', b'S', b'U',
+        ];
+        for (last, expected) in [
+            (&[0, 0, 0xc0, 1, 0x80][..], (2, 1, 0)),
+            (&[0, 0, 0xc0], (1, 1, 1)),
+        ] {
+            crate::conn::mock::run(
+                &[
+                    (&[10, 0x23, 0, 0, 0, 0, 0, 255], &record),
+                    (
+                        &[6, 1],
+                        &[0, 1, 1, 1, 0x23, 2, 0x8f, 0x57, 1, 0, 0x34, 0x12],
+                    ),
+                    (&[4, 0x2d, 10], &[0, 0, 0xc0, 1, 0x80]),
+                    (&[4, 0x2d, 11], &[0, 0, 0xc0, 2, 0x80]),
+                    (&[4, 0x2d, 12], last),
+                ],
+                |conn| {
+                    let counts = health_summary(conn).unwrap();
+                    assert_eq!((counts.ok, counts.crit, counts.unknown), expected);
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn threshold_values_use_the_same_signed_multiplier_as_readings() {
+        let mut bytes = vec![1, 0, 0x51, 1, 43, 0x22, 0x32, 10, 7, 1, 0x67, 0x68, 1, 1];
+        bytes.resize(48, 0);
+        bytes[21] = 1;
+        bytes[24..26].copy_from_slice(&[0xff, 0xc0]);
+        let record = Sdr::parse(bytes).unwrap();
+        let key = record.contents.common_data().unwrap().key;
+        let targets =
+            crate::conn::mock::run(&[(&[4, 0x27, 10], &[0, 0x11, 3, 0, 0, 0, 4, 0])], |conn| {
+                assert_eq!(
+                    read_thresholds(conn, &record, &key).unwrap(),
+                    "LNC=-3.00 °C  UC=-4.00 °C"
+                );
+            });
+        assert_eq!(
+            targets[0],
+            ipmi_rs::connection::RequestTargetAddress::BmcOrIpmb(
+                Address(0x22),
+                Channel::new(3).unwrap(),
+                ipmi_rs::connection::LogicalUnit::Two
+            )
+        );
+    }
 
     #[test]
     fn classifies_discrete_states_by_offset_before_wording() {

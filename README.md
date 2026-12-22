@@ -75,6 +75,17 @@ least-privileged BMC account and avoid putting production credentials in shared
 scripts. IPMI-over-LAN security depends on the authentication and cipher suites
 supported and enabled by the BMC; use it only on a trusted management network.
 
+For standard remote commands that require Operator or Administrator, ipmicfg
+asks the BMC to confirm the required session level before running the command.
+Monitoring and arbitrary `raw` requests keep the initial session level.
+The current `ipmi-rs` transport requests an Administrator maximum at login,
+so some controllers may reject a lower-privilege account at that step.
+
+The LAN transport can address only the primary BMC. Satellite sensor, FRU
+and power requests that require IPMB bridging are unavailable over LAN.
+Use a local IPMI device for these controllers. For sensor scans, `--verbose`
+shows the destination of a failed request.
+
 Global options:
 
 ```
@@ -278,6 +289,9 @@ chassis state. No vendor programs are required.
   unavailable sections and fails if no section could be read.
 
 The standard path uses [DCMI power commands](https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/dcmi-v1-1-rev1-0-spec.pdf#page=36).
+It checks capability parameter 3 for the power controller's address and
+channel. If the BMC reports that discovery is unsupported, ipmicfg queries
+the BMC directly.
 When Get Device ID reports Dell IANA 674, ipmicfg can also use the
 [Dell power monitoring commands](https://github.com/ipmitool/ipmitool/blob/master/lib/ipmi_delloem.c).
 Add `--dcmi` to any monitoring command to skip those extensions. Timestamps
@@ -542,8 +556,10 @@ fixed fan speed.
 - Chassis power control and FRU reads are issued as raw IPMI commands, since
   `ipmi-rs` does not yet model them as typed commands.
 - `lan show` reports IPv4, VLAN, gateway MAC and supported IPv6 addresses.
-  `lan set` configures IPv4, gateway MAC and VLAN parameters; IPv6 remains
-  display-only.
+  `lan set` configures IPv4, gateway MAC and VLAN parameters. It stops before
+  writing when another update is in progress. If the BMC explicitly reports
+  that it lacks the transaction marker, the tool proceeds and verifies each
+  write. IPv6 remains display-only.
 - User passwords are prompted without echo or read from `--password-file` and
   are limited to the broadly compatible 16-byte IPMI password form.
 - `user privilege` preserves the access bits you do not mention. A user needs
@@ -552,12 +568,25 @@ fixed fan speed.
   Some BMCs (Intel's S2600 family) reject the three-byte Set User Access request
   with completion code `0xC7`; the four-byte form is sent automatically on retry.
 - Logical FRUs are decoded through Get FRU Inventory commands. Physical I2C FRU
-  locators are listed, but direct EEPROM access is not attempted.
+  locators are listed without direct EEPROM access. Inventory validates the
+  common header and each standard area before displaying its fields. A bad
+  area produces a warning while other valid areas remain visible.
+  `inventory --fru-id ID --raw FILE` requires one matching device and reads
+  the entire advertised image before opening the file. Complete images with
+  checksum errors can still be exported for diagnosis.
+- A shared sensor record contributes one reading per sensor number. If the
+  controller cannot supply the required conversion factors, `sensors` shows
+  a labeled raw value. Thresholds use the same conversion as measurements.
 - Threshold-sensor health is derived from IPMI threshold status bits. Discrete
   sensors are classified from their SDR event-reading type and decoded asserted
   states. Asserted OEM/vendor-specific states with unknown semantics are shown
   as neutral rather than guessed to be failures; their raw state mask remains
   visible with `sensors --all`.
+- SEL and DCMI timestamps distinguish BMC local time, relative seconds and
+  unknown times. `sel --since` and `--until` exclude entries without calendar
+  timestamps. Filters use the BMC's reported SEL UTC offset when available.
+  If the offset is unavailable, ipmicfg warns and compares the UTC bounds
+  directly with the BMC clock.
 - SEL System Firmware Progress records use the standard IPMI extension table to
   report checkpoints such as memory initialization and starting the operating
   system boot process. Progress checkpoints and ordinary power-off/down state

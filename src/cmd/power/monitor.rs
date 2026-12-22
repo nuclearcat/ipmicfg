@@ -7,9 +7,9 @@ use std::io;
 use std::time::Duration;
 
 use ipmi_rs::connection::Response;
-use ipmi_rs::storage::Timestamp;
 
 use crate::cli::PowerSource;
+use crate::cmd::timestamp::BmcTime;
 use crate::cmd::{bmc_manufacturer_id, DELL_IANA};
 use crate::conn::Conn;
 use crate::ui;
@@ -33,9 +33,34 @@ pub(super) fn run(
     } else {
         bmc_manufacturer_id(conn)
     };
+    let mut controller = None;
     let mut meter = Meter {
         vendor,
-        send: &mut |netfn, cmd, data| conn.send_raw(netfn.into(), cmd, data.to_vec()),
+        send: &mut |netfn, cmd, data| {
+            // Capabilities and Dell OEM commands stay on the BMC. Locate
+            // the DCMI power endpoint once, even in watch mode.
+            if netfn == dcmi::NETFN && matches!(cmd, dcmi::GET_READING | dcmi::GET_LIMIT) {
+                let target = match controller {
+                    Some(target) => target,
+                    None => {
+                        let target = dcmi::Controller::discover(conn)?;
+                        controller = Some(target);
+                        target
+                    }
+                };
+                if let dcmi::Controller::Satellite(address, channel) = target {
+                    return conn.send_raw_to(
+                        netfn.into(),
+                        cmd,
+                        data.to_vec(),
+                        address,
+                        channel,
+                        ipmi_rs::connection::LogicalUnit::Zero,
+                    );
+                }
+            }
+            conn.send_raw(netfn.into(), cmd, data.to_vec())
+        },
     };
     loop {
         meter.show(view)?;
@@ -197,11 +222,7 @@ fn amps(tenths: u16) -> String {
 }
 
 fn timestamp(seconds: u32) -> String {
-    match seconds {
-        0 | u32::MAX => "unknown".into(),
-        1..=0x1fff_ffff => format!("{seconds}s relative"),
-        _ => Timestamp::from(seconds).to_string(),
-    }
+    BmcTime::from(seconds).to_string()
 }
 
 // Callers specify the entire required prefix length in Meter::get.

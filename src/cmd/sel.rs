@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use ipmi_rs::connection::{CompletionErrorCode, NetFn};
-use ipmi_rs::storage::sdr::record::{IdentifiableSensor, InstancedSensor, RecordContents};
+use ipmi_rs::storage::sdr::record::SensorKey;
 use ipmi_rs::storage::sdr::{EventData2Type, EventData3Type, SensorType};
 use ipmi_rs::storage::sel::{
     ClearSel, Entry, ErasureProgress, EventDirection, GetSelInfo, RecordId, ReserveSel, SelCommand,
@@ -14,73 +14,133 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use crate::cli::{SelAction, SelArgs, SelSeverity};
+use crate::cmd::timestamp::BmcTime;
 use crate::cmd::{bmc_manufacturer_id, cisco, confirm, fujitsu};
 use crate::conn::Conn;
 use crate::ui::{self, Align, Cell, Table};
 
-/// Sensor names from the SDR repository.
-///
-/// Keyed by `(sensor type, sensor number)` because a sensor number is only
-/// unique per owner and LUN — a board can have both a Temperature 7 and a
-/// Fan 7. A SEL record names the same pair, so the exact key is the right
-/// lookup, with a guarded fallback for controllers that disagree with
-/// themselves about a sensor's type. See [`SensorNames::get`].
-#[derive(Default)]
-struct SensorNames {
-    by_type_and_number: HashMap<(u8, u8), String>,
-    /// Names keyed by sensor number alone. `None` marks a number that more
-    /// than one SDR record claims, where a name cannot be chosen safely.
-    by_number: HashMap<u8, Option<String>>,
+/// A sensor number is scoped to an owner (IPMB address or software ID),
+/// channel and LUN. Keep these fields even for the OEM sensor type fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct SensorAddress {
+    owner: u8,
+    channel: u8,
+    lun: u8,
+    number: u8,
 }
+
+impl From<SensorKey> for SensorAddress {
+    fn from(key: SensorKey) -> Self {
+        Self {
+            owner: key.owner_id.into(),
+            channel: key.owner_channel.value(),
+            lun: key.owner_lun.value(),
+            number: key.sensor_number.get(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct SensorNames(HashMap<(SensorAddress, Option<u8>), Option<String>>);
 
 impl SensorNames {
-    fn insert(&mut self, sensor_type: u8, sensor_number: u8, name: String) {
-        self.by_number
-            .entry(sensor_number)
-            .and_modify(|existing| {
-                // Two records under one number: only ambiguous if they disagree.
-                if existing.as_deref() != Some(name.as_str()) {
-                    *existing = None;
-                }
-            })
-            .or_insert_with(|| Some(name.clone()));
-        self.by_type_and_number
-            .insert((sensor_type, sensor_number), name);
+    fn insert(&mut self, address: SensorAddress, ty: u8, name: String) {
+        if name.is_empty() {
+            return;
+        }
+        for kind in [Some(ty), None] {
+            self.0
+                .entry((address, kind))
+                .and_modify(|old| {
+                    if old.as_deref() != Some(&name) {
+                        *old = None; // ambiguous even if another matching record arrives
+                    }
+                })
+                .or_insert_with(|| Some(name.clone()));
+        }
     }
 
-    /// Look up the name a SEL record's sensor was given in the SDR.
-    ///
-    /// Falls back to the sensor number alone when the exact pair is absent.
-    /// A BMC can log an event under a different sensor type than the one its
-    /// own SDR record declares — Cisco does this for OEM sensor types — which
-    /// otherwise leaves a named sensor rendered as a bare number. The fallback
-    /// only applies when exactly one SDR record uses that number, so it can
-    /// never pick between two sensors that merely share one.
-    fn get(&self, sensor_type: u8, sensor_number: u8) -> Option<&str> {
-        self.by_type_and_number
-            .get(&(sensor_type, sensor_number))
-            .map(String::as_str)
-            .or_else(|| self.by_number.get(&sensor_number)?.as_deref())
+    fn get(&self, address: SensorAddress, ty: u8) -> Option<&str> {
+        // Some BMCs report an OEM type different from the SDR. Only fall
+        // back when the same address has a single unambiguous name.
+        self.0
+            .get(&(address, Some(ty)))
+            .or_else(|| self.0.get(&(address, None)))?
+            .as_deref()
     }
 }
-type OemDecodedEntries = HashMap<u16, fujitsu::DecodedSelEntry>;
-/// Event Data 1–3 exactly as the BMC sent them, keyed by record ID.
-///
-/// `EventData` keeps only what IPMI 2.0 p. 29.7 defines: the offset, plus bytes
-/// 2 and 3 when byte 1's selector bits say they carry something. For the OEM
-/// sensor class (event/reading types 70h–7Fh) that table leaves bytes 2 and 3 as
-/// optional OEM codes, and vendors routinely leave the selectors at 00b while
-/// still putting payload in them — which the parsed form then drops. Keeping the
-/// wire bytes is the only way to show an undecodable record in full.
-type RawEventData = HashMap<u16, [u8; 3]>;
 
-const DELL_MANUFACTURER_IDS: [u32; 2] = [0x000028, 0x0002A2];
+type OemDecodedEntries = HashMap<u16, fujitsu::DecodedSelEntry>;
+
+/// Keep the original records. The typed parser hides the timestamp value,
+/// drops some OEM bytes and may require normalizing a reserved channel.
+#[derive(Default)]
+struct WireRecords(HashMap<u16, [u8; 16]>);
+
+impl WireRecords {
+    fn timestamp(&self, id: u16) -> Option<BmcTime> {
+        let raw = self.0.get(&id)?;
+        match raw[2] {
+            2 | 0xc0..=0xdf => Some(BmcTime::from(u32::from_le_bytes([
+                raw[3], raw[4], raw[5], raw[6],
+            ]))),
+            _ => None,
+        }
+    }
+
+    fn timestamp_text(&self, id: u16) -> String {
+        self.timestamp(id)
+            .map_or_else(|| "—".into(), |t| t.to_string())
+    }
+
+    fn calendar_seconds(&self, id: u16) -> Option<i64> {
+        self.timestamp(id).and_then(BmcTime::calendar_seconds)
+    }
+
+    fn local_bounds(
+        &self,
+        conn: &mut Conn,
+        since: Option<i64>,
+        until: Option<i64>,
+        follow: bool,
+    ) -> (Option<i64>, Option<i64>) {
+        if (since.is_none() && until.is_none())
+            || (!follow && !self.0.keys().any(|&id| self.calendar_seconds(id).is_some()))
+        {
+            return (since, until);
+        }
+        let offset = sel_offset_seconds(conn).unwrap_or_else(|| {
+            eprintln!("Warning: SEL UTC offset unavailable. Comparing time filters against the BMC clock.");
+            0
+        });
+        (
+            since.map(|v| v.saturating_add(offset)),
+            until.map(|v| v.saturating_add(offset)),
+        )
+    }
+
+    fn event_data(&self, id: u16) -> Option<[u8; 3]> {
+        let raw = self.0.get(&id)?;
+        (raw[2] == 2).then_some([raw[13], raw[14], raw[15]])
+    }
+
+    fn address(&self, id: u16) -> Option<SensorAddress> {
+        let raw = self.0.get(&id)?;
+        (raw[2] == 2).then_some(SensorAddress {
+            owner: raw[7],
+            channel: raw[8] >> 4,
+            lun: if raw[7] & 1 == 0 { raw[8] & 3 } else { 0 },
+            number: raw[11],
+        })
+    }
+}
+
 // IANA 9 and 5771 are both registered to Cisco; UCS servers report 5771.
 const CISCO_MANUFACTURER_IDS: [u32; 2] = [0x000009, cisco::UCS_MANUFACTURER_ID];
 
 struct RenderContext<'a> {
     decoded: &'a OemDecodedEntries,
-    raw_event_data: &'a RawEventData,
+    wire: &'a WireRecords,
     manufacturer_id: Option<u32>,
     args: &'a SelArgs,
     names: &'a SensorNames,
@@ -172,15 +232,19 @@ fn list(conn: &mut Conn, args: &SelArgs) -> Result<(), String> {
     // labelled with sensor names, then reads every record one at a time. On a
     // busy BMC that is seconds of silence before the first row appears.
     let progress = ui::Progress::start("Enumerating, please wait...");
-    let names = sensor_names(conn)?;
+    let names = sensor_names(conn).unwrap_or_else(|error| {
+        eprintln!("Warning: using numeric SEL sensor identities ({error})");
+        SensorNames::default()
+    });
     let info = conn
         .send_recv(GetSelInfo)
         .map_err(|e| format!("Get SEL Info failed: {e:?}"))?;
-    let (entries, raw_event_data) = if info.entries == 0 {
-        (Vec::new(), RawEventData::new())
+    let (entries, wire) = if info.entries == 0 {
+        (Vec::new(), WireRecords::default())
     } else {
         read_entries(conn)?
     };
+    let (since, until) = wire.local_bounds(conn, since, until, args.follow);
     let manufacturer_id = bmc_manufacturer_id(conn);
     let decode_fujitsu_oem =
         !args.no_oem_decode && manufacturer_id.is_some_and(fujitsu::is_fujitsu_manufacturer);
@@ -192,7 +256,7 @@ fn list(conn: &mut Conn, args: &SelArgs) -> Result<(), String> {
         .collect();
     let render = RenderContext {
         decoded: &decoded,
-        raw_event_data: &raw_event_data,
+        wire: &wire,
         manufacturer_id,
         args,
         names: &names,
@@ -210,8 +274,8 @@ fn list(conn: &mut Conn, args: &SelArgs) -> Result<(), String> {
         let current_info = conn
             .send_recv(GetSelInfo)
             .map_err(|e| format!("Get SEL Info failed while following: {e:?}"))?;
-        let (current, raw_event_data) = if current_info.entries == 0 {
-            (Vec::new(), RawEventData::new())
+        let (current, wire) = if current_info.entries == 0 {
+            (Vec::new(), WireRecords::default())
         } else {
             read_entries(conn)?
         };
@@ -226,7 +290,7 @@ fn list(conn: &mut Conn, args: &SelArgs) -> Result<(), String> {
             let decoded = decode_oem_entries(conn, &fresh, decode_fujitsu_oem);
             let render = RenderContext {
                 decoded: &decoded,
-                raw_event_data: &raw_event_data,
+                wire: &wire,
                 manufacturer_id,
                 args,
                 names: &names,
@@ -238,9 +302,9 @@ fn list(conn: &mut Conn, args: &SelArgs) -> Result<(), String> {
     }
 }
 
-fn read_entries(conn: &mut Conn) -> Result<(Vec<Entry>, RawEventData), String> {
+fn read_entries(conn: &mut Conn) -> Result<(Vec<Entry>, WireRecords), String> {
     let mut entries = Vec::new();
-    let mut raw_event_data = RawEventData::new();
+    let mut wire = WireRecords::default();
     let mut record_id = RecordId::FIRST;
     let mut seen = HashSet::new();
     loop {
@@ -270,22 +334,20 @@ fn read_entries(conn: &mut Conn) -> Result<(Vec<Entry>, RawEventData), String> {
         let mut raw = [0u8; 16];
         raw.copy_from_slice(&response.data()[2..18]);
         let actual_id = u16::from_le_bytes([raw[0], raw[1]]);
-        let entry = parse_sel_record(raw, &mut raw_event_data);
+        let entry = parse_sel_record(raw, &mut wire);
         entries.push(entry);
         if !step_pagination(&mut seen, record_id, actual_id, next)? {
             break;
         }
         record_id = next;
     }
-    Ok((entries, raw_event_data))
+    Ok((entries, wire))
 }
 
-fn parse_sel_record(mut raw: [u8; 16], raw_event_data: &mut RawEventData) -> Entry {
+fn parse_sel_record(mut raw: [u8; 16], wire: &mut WireRecords) -> Entry {
     let id = u16::from_le_bytes([raw[0], raw[1]]);
+    wire.0.insert(id, raw);
     if raw[2] == 0x02 {
-        // Record the event data bytes before normalizing them, so an
-        // undecodable record can be shown exactly as the BMC reported it.
-        raw_event_data.insert(id, [raw[13], raw[14], raw[15]]);
         // IPMI 2.0 p. 29.7 assigns bits 7:6 to Event Data 2 and
         // bits 5:4 to Event Data 3. ipmi-rs currently interprets those two
         // selectors in the opposite order, so normalize the selector bits
@@ -370,15 +432,7 @@ fn collect_display_items(entries: Vec<Entry>, render: &RenderContext<'_>) -> Vec
     }
 
     items.retain(|item| match item {
-        DisplayItem::Single(entry) => matches_entry(
-            entry,
-            render.decoded,
-            render.manufacturer_id,
-            render.args,
-            render.names,
-            render.since,
-            render.until,
-        ),
+        DisplayItem::Single(entry) => matches_entry(entry, render),
         DisplayItem::OemText(group) => {
             matches_oem_text(group, render.args, render.since, render.until)
         }
@@ -482,26 +536,12 @@ fn print_entries(entries: Vec<Entry>, render: &RenderContext<'_>, heading: Optio
 
 fn sensor_names(conn: &mut Conn) -> Result<SensorNames, String> {
     let mut names = SensorNames::default();
-    for record in conn.collect_sdrs()?.iter() {
-        let (sensor_type, sensor_number, id) = match &record.contents {
-            RecordContents::FullSensor(sensor) => (
-                (*sensor.ty()).into(),
-                sensor.key_data().sensor_number.get(),
-                sensor.id_string().to_string(),
-            ),
-            RecordContents::CompactSensor(sensor) => (
-                (*sensor.ty()).into(),
-                sensor.key_data().sensor_number.get(),
-                sensor.id_string().to_string(),
-            ),
-            RecordContents::EventOnlySensor(sensor) => (
-                sensor.ty.into(),
-                sensor.key.sensor_number.get(),
-                sensor.id_string.to_string(),
-            ),
-            _ => continue,
-        };
-        names.insert(sensor_type, sensor_number, id);
+    for record in conn.collect_sdrs()? {
+        if let Some(ty) = record.contents.sensor_type() {
+            for (key, name) in record.instances() {
+                names.insert(key.into(), ty.into(), name);
+            }
+        }
     }
     Ok(names)
 }
@@ -575,17 +615,18 @@ fn displayed_severity(
     entry_severity(entry)
 }
 
-fn matches_entry(
-    entry: &Entry,
-    decoded: &OemDecodedEntries,
-    manufacturer_id: Option<u32>,
-    args: &SelArgs,
-    names: &SensorNames,
-    since: Option<i64>,
-    until: Option<i64>,
-) -> bool {
+fn matches_entry(entry: &Entry, render: &RenderContext<'_>) -> bool {
+    let RenderContext {
+        decoded,
+        manufacturer_id,
+        args,
+        names,
+        wire,
+        since,
+        until,
+    } = *render;
     if since.is_some() || until.is_some() {
-        let Some(timestamp) = entry_timestamp(entry) else {
+        let Some(timestamp) = wire.calendar_seconds(entry_id(entry).value()) else {
             return false;
         };
         if since.is_some_and(|value| timestamp < value)
@@ -595,7 +636,7 @@ fn matches_entry(
         }
     }
     if let Some(pattern) = &args.sensor {
-        let mut haystack = entry_sensor(entry, names);
+        let mut haystack = entry_sensor(entry, names, wire);
         if let Some(oem) = decoded.get(&entry_id(entry).value()) {
             haystack.push(' ');
             haystack.push_str(&oem.text);
@@ -624,28 +665,15 @@ fn parse_time(value: &str) -> Result<i64, String> {
         .map_err(|_| format!("invalid time '{value}'; use RFC 3339 or a Unix timestamp"))
 }
 
-/// The timestamp as the SEL table renders it, or `None` for a record that
-/// carries no usable time — an untimestamped OEM record, or a controller that
-/// has not had its clock set.
-fn entry_timestamp_text(entry: &Entry) -> Option<String> {
-    let rendered = match entry {
-        Entry::System { timestamp, .. } | Entry::OemTimestamped { timestamp, .. } => {
-            timestamp.to_string()
-        }
-        Entry::OemNotTimestamped { .. } => return None,
+/// Convert UTC filter bounds to the BMC's local seconds (IPMI §§31.11a–b).
+/// The optional command returns a signed minute count. 07FFh is unspecified.
+fn sel_offset_seconds(conn: &mut Conn) -> Option<i64> {
+    let reply = conn.send_raw(NetFn::Storage, 0x5c, vec![]).ok()?;
+    let &[lo, hi, ..] = reply.data() else {
+        return None;
     };
-    (rendered != "Unknown").then_some(rendered)
-}
-
-fn entry_timestamp(entry: &Entry) -> Option<i64> {
-    let rendered = entry_timestamp_text(entry)?;
-    if let Ok(unix) = rendered.parse::<i64>() {
-        Some(unix)
-    } else {
-        OffsetDateTime::parse(&rendered, &Rfc3339)
-            .ok()
-            .map(|time| time.unix_timestamp())
-    }
+    let minutes = i16::from_le_bytes([lo, hi]);
+    (reply.cc() == 0 && (-1440..=1440).contains(&minutes)).then_some(i64::from(minutes) * 60)
 }
 
 fn entry_id(entry: &Entry) -> RecordId {
@@ -656,7 +684,7 @@ fn entry_id(entry: &Entry) -> RecordId {
     }
 }
 
-fn entry_sensor(entry: &Entry, names: &SensorNames) -> String {
+fn entry_sensor(entry: &Entry, names: &SensorNames, records: &WireRecords) -> String {
     match entry {
         Entry::System {
             sensor_type,
@@ -664,7 +692,10 @@ fn entry_sensor(entry: &Entry, names: &SensorNames) -> String {
             ..
         } => {
             let ty = SensorType::from(*sensor_type);
-            match names.get(*sensor_type, *sensor_number) {
+            match records
+                .address(entry_id(entry).value())
+                .and_then(|address| names.get(address, *sensor_type))
+            {
                 Some(name) => format!("{name} ({ty} #{sensor_number})"),
                 None => format!("{ty} #{sensor_number}"),
             }
@@ -1019,12 +1050,8 @@ fn push_entry(table: &mut Table, entry: &Entry, render: &RenderContext<'_>) {
     let decoded = render.decoded;
     let manufacturer_id = render.manufacturer_id;
     match entry {
-        Entry::System {
-            record_id,
-            timestamp,
-            ..
-        } => {
-            let sensor = entry_sensor(entry, render.names);
+        Entry::System { record_id, .. } => {
+            let sensor = entry_sensor(entry, render.names, render.wire);
             let oem = decoded.get(&record_id.value());
             let desc = match oem {
                 Some(oem) if oem.css => format!("{} (CSS component)", oem.text),
@@ -1032,14 +1059,14 @@ fn push_entry(table: &mut Table, entry: &Entry, render: &RenderContext<'_>) {
                 None => entry_row_description(
                     entry,
                     manufacturer_id,
-                    render.raw_event_data.get(&record_id.value()).copied(),
+                    render.wire.event_data(record_id.value()),
                 ),
             };
             let (severity, rendered_severity) =
                 severity_label(displayed_severity(entry, decoded, manufacturer_id));
             table.row(vec![
                 Cell::new(format!("0x{:04X}", record_id.value())),
-                Cell::new(timestamp.to_string()),
+                Cell::new(render.wire.timestamp_text(record_id.value())),
                 Cell::colored(severity, rendered_severity),
                 Cell::new(sensor),
                 Cell::colored(strip(&desc), desc),
@@ -1048,14 +1075,14 @@ fn push_entry(table: &mut Table, entry: &Entry, render: &RenderContext<'_>) {
         Entry::OemTimestamped {
             record_id,
             ty,
-            timestamp,
             manufacturer_id,
             data,
+            ..
         } => {
             let (severity, rendered_severity) = severity_label(entry_severity(entry));
             table.row(vec![
                 Cell::new(format!("0x{:04X}", record_id.value())),
-                Cell::new(timestamp.to_string()),
+                Cell::new(render.wire.timestamp_text(record_id.value())),
                 Cell::colored(severity, rendered_severity),
                 Cell::new(format!("OEM 0x{ty:02X}")),
                 Cell::new(format!("mfg 0x{manufacturer_id:06X}  {}", oem_dump(data))),
@@ -1094,10 +1121,10 @@ pub fn entry_description(entry: &Entry) -> String {
 fn entry_row_description(
     entry: &Entry,
     manufacturer_id: Option<u32>,
-    raw_event_data: Option<[u8; 3]>,
+    event_data_bytes: Option<[u8; 3]>,
 ) -> String {
     vendor_description(entry, manufacturer_id)
-        .unwrap_or_else(|| display_entry_description(entry, raw_event_data))
+        .unwrap_or_else(|| display_entry_description(entry, event_data_bytes))
 }
 
 /// Vendor-specific text for records the IPMI spec leaves undefined.
@@ -1145,7 +1172,7 @@ fn cisco_led_indication(entry: &Entry, manufacturer_id: Option<u32>) -> Option<&
 }
 
 fn dell_oem_diagnostic_description(entry: &Entry, manufacturer_id: Option<u32>) -> Option<String> {
-    if !manufacturer_id.is_some_and(|id| DELL_MANUFACTURER_IDS.contains(&id)) {
+    if manufacturer_id != Some(crate::cmd::DELL_IANA) {
         return None;
     }
     let Entry::System {
@@ -1318,15 +1345,8 @@ fn clear(conn: &mut Conn, yes: bool) -> Result<(), String> {
         .send_recv(GetSelInfo)
         .map_err(|e| format!("Get SEL Info failed: {e:?}"))?;
 
-    // Note: there is no capability bit for the Clear SEL command (0x47) — it is
-    // mandatory for any SEL device. The Operation Support bit the library calls
-    // `Clear` is really "Delete SEL Entry supported" (the optional per-entry
-    // delete, 0x44), so we must not gate Clear on it.
-    //
-    // TODO(ipmi-rs#54): upstream renames the mislabeled `Command::Clear` variant
-    // (https://github.com/datdenkikniet/ipmi-rs/pull/54). Once we bump the pinned
-    // rev past that merge, drop the stale `SelCommand::Clear` variant references.
-
+    // Clear SEL (47h) is mandatory for SEL devices. The Delete SEL Entry
+    // support bit applies only to the optional per-entry command (46h).
     if !yes && !confirm(&format!("Erase all {} SEL entries?", info.entries)) {
         println!("Aborted.");
         return Ok(());
@@ -1417,6 +1437,15 @@ fn delete(conn: &mut Conn, record_id: u16, yes: bool) -> Result<(), String> {
             response.cc()
         ));
     }
+    let &[lo, hi, ..] = response.data() else {
+        return Err("Delete SEL Entry returned no record ID".into());
+    };
+    let deleted = u16::from_le_bytes([lo, hi]);
+    if deleted != record_id {
+        return Err(format!(
+            "Delete SEL Entry confirmed 0x{deleted:04X}, requested 0x{record_id:04X}"
+        ));
+    }
     println!(
         "{} entry 0x{:04X} deleted",
         ui::green("OK:"),
@@ -1437,21 +1466,16 @@ pub fn health_summary(conn: &mut Conn, recent_limit: usize) -> Result<HealthSumm
     let info = conn
         .send_recv(GetSelInfo)
         .map_err(|e| format!("Get SEL Info failed: {e:?}"))?;
-    let (entries, raw_event_data) = if info.entries == 0 {
-        (Vec::new(), RawEventData::new())
+    let (entries, wire) = if info.entries == 0 {
+        (Vec::new(), WireRecords::default())
     } else {
         read_entries(conn)?
     };
     let manufacturer_id = bmc_manufacturer_id(conn);
     let decode_fujitsu_oem = manufacturer_id.is_some_and(fujitsu::is_fujitsu_manufacturer);
     let decoded = decode_oem_entries(conn, &entries, decode_fujitsu_oem);
-    let (critical, recent_critical) = summarize_entries(
-        &entries,
-        &decoded,
-        manufacturer_id,
-        &raw_event_data,
-        recent_limit,
-    );
+    let (critical, recent_critical) =
+        summarize_entries(&entries, &decoded, manufacturer_id, &wire, recent_limit);
     Ok(HealthSummary {
         entries: info.entries,
         overflow: info.overflow,
@@ -1464,7 +1488,7 @@ fn summarize_entries(
     entries: &[Entry],
     decoded: &OemDecodedEntries,
     manufacturer_id: Option<u32>,
-    raw_event_data: &RawEventData,
+    wire: &WireRecords,
     recent_limit: usize,
 ) -> (usize, Vec<String>) {
     let is_critical = |entry: &Entry| {
@@ -1481,16 +1505,14 @@ fn summarize_entries(
             let desc = match decoded.get(&id) {
                 Some(oem) if oem.css => format!("{} (CSS component)", oem.text),
                 Some(oem) => oem.text.clone(),
-                None => {
-                    entry_row_description(entry, manufacturer_id, raw_event_data.get(&id).copied())
-                }
+                None => entry_row_description(entry, manufacturer_id, wire.event_data(id)),
             };
             format!(
                 "0x{:04X}  {}  {}",
                 id,
                 // Keep the column aligned when one record of several is
                 // untimestamped, rather than shifting the description left.
-                entry_timestamp_text(entry).unwrap_or_else(|| "—".to_string()),
+                wire.timestamp_text(id),
                 desc
             )
         })
@@ -1769,6 +1791,7 @@ mod tests {
             SelSeverity::Normal
         );
         assert!(dell_oem_diagnostic_description(&entry, None).is_none());
+        assert!(dell_oem_diagnostic_description(&entry, Some(40)).is_none());
         assert!(dell_oem_diagnostic_description(&entry, Some(0x000157)).is_none());
     }
 
@@ -2057,41 +2080,155 @@ mod tests {
     }
 
     #[test]
-    fn sensor_names_are_keyed_by_type_and_number() {
+    fn sensor_names_are_scoped_to_the_generator_and_shared_number() {
         let mut names = SensorNames::default();
-        names.insert(0x01, 7, "Temperature 7".to_string());
-        names.insert(0x04, 7, "Fan 7".to_string());
-        let entry = system_event(EventDirection::Assert, 0x01, 0);
-        let Entry::System { sensor_number, .. } = &entry else {
-            unreachable!()
-        };
-        assert_eq!(*sensor_number, 1);
-        names.insert(0x01, 1, "CPU Temp".to_string());
-        assert!(entry_sensor(&entry, &names).starts_with("CPU Temp"));
-
-        // Two sensors share number 7, so neither can be chosen for a SEL
-        // record whose sensor type matches neither of them.
-        assert_eq!(names.get(0xDC, 7), None);
-        // Only one sensor has number 1, so a type the SDR disagrees with still
-        // resolves rather than rendering as a bare number.
-        assert_eq!(names.get(0xDC, 1), Some("CPU Temp"));
-        assert_eq!(names.get(0x01, 1), Some("CPU Temp"));
-        assert_eq!(names.get(0xDC, 26), None);
+        let mut wire = WireRecords::default();
+        let entry = parse_sel_record(
+            [1, 0, 2, 0, 0, 0, 0, 0x20, 0x32, 4, 1, 7, 1, 0, 0xff, 0xff],
+            &mut wire,
+        );
+        let key = SensorKey::parse(&[0x20, 0x32, 7]).unwrap();
+        let address = SensorAddress::from(key);
+        names.insert(address, 1, "First".into());
+        names.insert(
+            SensorAddress {
+                owner: 0x22,
+                ..address
+            },
+            1,
+            "Second".into(),
+        );
+        names.insert(
+            SensorAddress {
+                channel: 0,
+                ..address
+            },
+            1,
+            "Other channel".into(),
+        );
+        names.insert(SensorAddress { lun: 0, ..address }, 1, "Other LUN".into());
+        assert!(entry_sensor(&entry, &names, &wire).starts_with("First"));
+        // Type fallback is safe only for a unique name at this address.
+        assert_eq!(names.get(address, 0xdc), Some("First"));
+        names.insert(address, 4, "Fan 7".into());
+        assert_eq!(names.get(address, 0xdc), None);
+        assert_eq!(names.get(address, 4), Some("Fan 7"));
+        names.insert(address, 1, "Conflicting".into());
+        assert_eq!(names.get(address, 1), None);
+        assert!(!entry_sensor(&entry, &names, &wire).contains("First"));
     }
 
     #[test]
-    fn renders_entry_timestamps_for_the_status_summary() {
-        let entry = system_event(EventDirection::Assert, 0x01, 0);
-        assert_eq!(
-            entry_timestamp_text(&entry).as_deref(),
-            Some("2023-11-14T22:13:20Z")
+    fn preserves_special_and_oem_timestamps() {
+        let mut wire = WireRecords::default();
+        for kind in [2, 0xc0, 0xdf] {
+            for seconds in [0u32, 17, 0x2000_0000, 0x2000_0001, 1_700_000_000, u32::MAX] {
+                let mut raw = [1, 0, kind, 0, 0, 0, 0, 0x20, 0, 4, 8, 1, 0x6f, 1, 255, 255];
+                raw[3..7].copy_from_slice(&seconds.to_le_bytes());
+                parse_sel_record(raw, &mut wire);
+                assert_eq!(wire.timestamp(1), Some(BmcTime::from(seconds)));
+            }
+        }
+        parse_sel_record(
+            [1, 0, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            &mut wire,
         );
-        assert_eq!(entry_timestamp(&entry), Some(1_700_000_000));
+        assert_eq!(wire.timestamp(1), None);
+    }
 
-        // An OEM record with no timestamp field has no time to show.
-        let untimestamped = oem(1, [0; 13]);
-        assert_eq!(entry_timestamp_text(&untimestamped), None);
-        assert_eq!(entry_timestamp(&untimestamped), None);
+    #[test]
+    fn calendar_filter_converts_the_bounds_and_excludes_undated_events() {
+        let mut wire = WireRecords::default();
+        let utc = parse_time("2023-11-14T22:13:20Z").unwrap();
+        let local = (utc + 7200) as u32;
+        let entries = [local - 1, local, local + 1, 0, 17, 0x2000_0000, u32::MAX]
+            .into_iter()
+            .enumerate()
+            .map(|(index, seconds)| {
+                let mut raw = [
+                    index as u8 + 1,
+                    0,
+                    2,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0x20,
+                    0,
+                    4,
+                    8,
+                    10,
+                    0x6f,
+                    1,
+                    255,
+                    255,
+                ];
+                raw[3..7].copy_from_slice(&seconds.to_le_bytes());
+                parse_sel_record(raw, &mut wire)
+            })
+            .collect::<Vec<_>>();
+        crate::conn::mock::run(&[(&[10, 0x5c], &[0, 120, 0])], |conn| {
+            assert_eq!(wire.local_bounds(conn, None, None, false), (None, None));
+            let (since, until) = wire.local_bounds(conn, Some(utc), Some(utc), false);
+            let render = RenderContext {
+                wire: &wire,
+                decoded: &OemDecodedEntries::new(),
+                manufacturer_id: None,
+                args: &SelArgs::default(),
+                names: &SensorNames::default(),
+                since,
+                until,
+            };
+            let hits = entries
+                .iter()
+                .filter(|e| matches_entry(e, &render))
+                .map(|e| entry_id(e).value())
+                .collect::<Vec<_>>();
+            assert_eq!(hits, [2]);
+            assert!(!matches_entry(
+                entries.last().unwrap(),
+                &RenderContext {
+                    until: None,
+                    ..render
+                }
+            ));
+        });
+    }
+
+    #[test]
+    fn converts_signed_sel_offsets_and_recognizes_unspecified() {
+        for (minutes, seconds) in [
+            (120i16, Some(7200)),
+            (-480, Some(-28800)),
+            (0x07ff, None),
+            (-1441, None),
+        ] {
+            let [lo, hi] = minutes.to_le_bytes();
+            crate::conn::mock::run(&[(&[10, 0x5c], &[0, lo, hi])], |conn| {
+                assert_eq!(sel_offset_seconds(conn), seconds)
+            });
+        }
+    }
+
+    #[test]
+    fn delete_requires_the_correct_acknowledgement() {
+        for (reply, valid) in [
+            (&[0, 0x23, 1][..], true),
+            (&[0, 0x24, 1], false),
+            (&[0], false),
+        ] {
+            crate::conn::mock::run(
+                &[
+                    (
+                        &[10, 0x40],
+                        &[0, 0x51, 1, 0, 0, 0x10, 0, 0, 0, 0, 255, 255, 255, 255, 0x0a],
+                    ),
+                    (&[10, 0x42], &[0, 0x34, 0x12]),
+                    (&[10, 0x46, 0x34, 0x12, 0x23, 1], reply),
+                ],
+                |conn| assert_eq!(delete(conn, 0x123, true).is_ok(), valid),
+            );
+        }
     }
 
     #[test]
@@ -2109,28 +2246,18 @@ mod tests {
             oem(0x00FF, *b"\x20\x01c: fatal so"),
             oem(0x0100, *b"\x20\x02ftlockup\x00\x00\x00"),
         ];
-        let raw_event_data = RawEventData::new();
+        let wire = WireRecords::default();
         let decoded = OemDecodedEntries::new();
         let names = SensorNames::default();
-        let base_args = || SelArgs {
-            action: None,
-            raw: false,
-            no_oem_decode: false,
-            since: None,
-            until: None,
-            sensor: None,
-            severity: None,
-            limit: None,
-            follow: false,
-        };
-
         // `--severity critical` must retain the grouped kernel panic message,
         // and `--limit 1` must keep the full 3-chunk group as one logical row.
-        let mut args = base_args();
-        args.severity = Some(SelSeverity::Critical);
-        args.limit = Some(1);
+        let args = SelArgs {
+            severity: Some(SelSeverity::Critical),
+            limit: Some(1),
+            ..SelArgs::default()
+        };
         let render = RenderContext {
-            raw_event_data: &raw_event_data,
+            wire: &wire,
             decoded: &decoded,
             manufacturer_id: None,
             args: &args,
@@ -2150,8 +2277,10 @@ mod tests {
         ));
 
         // `--severity unknown` must not match a group whose text is critical.
-        let mut unknown_args = base_args();
-        unknown_args.severity = Some(SelSeverity::Unknown);
+        let unknown_args = SelArgs {
+            severity: Some(SelSeverity::Unknown),
+            ..SelArgs::default()
+        };
         let unknown_render = RenderContext {
             args: &unknown_args,
             ..render
@@ -2159,8 +2288,10 @@ mod tests {
         assert!(collect_display_items(entries.clone(), &unknown_render).is_empty());
 
         // `--sensor` matches against the reassembled text as well as the OEM label.
-        let mut sensor_args = base_args();
-        sensor_args.sensor = Some("softlockup".to_string());
+        let sensor_args = SelArgs {
+            sensor: Some("softlockup".into()),
+            ..SelArgs::default()
+        };
         let sensor_render = RenderContext {
             args: &sensor_args,
             ..render
@@ -2185,12 +2316,15 @@ mod tests {
                 text: "DIMM 1A uncorrectable ECC error".to_string(),
             },
         );
-        let (critical, recent) =
-            summarize_entries(&[entry], &decoded, Some(0x002880), &RawEventData::new(), 5);
+        let mut wire = WireRecords::default();
+        let mut raw = [1, 0, 2, 0, 0, 0, 0, 0x20, 0, 4, 1, 1, 0x7f, 6, 255, 255];
+        raw[3..7].copy_from_slice(&1_700_000_000u32.to_le_bytes());
+        parse_sel_record(raw, &mut wire);
+        let (critical, recent) = summarize_entries(&[entry], &decoded, Some(0x002880), &wire, 5);
         assert_eq!(critical, 1);
         assert_eq!(
             recent,
-            vec!["0x0001  2023-11-14T22:13:20Z  DIMM 1A uncorrectable ECC error (CSS component)"]
+            vec!["0x0001  2023-11-14T22:13:20 (BMC local)  DIMM 1A uncorrectable ECC error (CSS component)"]
         );
     }
 
@@ -2218,19 +2352,19 @@ mod tests {
 
         // A System Event record whose generator channel is the reserved 0x0C
         // still parses as a System Event after sanitizing the channel nibble.
-        let mut raw_event_data = RawEventData::new();
+        let mut wire = WireRecords::default();
         let reserved_channel = [
             0x01, 0x00, 0x02, 0x00, 0x67, 0x3D, 0x65, 0x20, 0xC0, 0x04, 0x08, 0x01, 0x6F, 0x03,
             0xFF, 0xFF,
         ];
-        let parsed = parse_sel_record(reserved_channel, &mut raw_event_data);
+        let parsed = parse_sel_record(reserved_channel, &mut wire);
         assert!(matches!(parsed, Entry::System { .. }));
         assert_eq!(entry_severity(&parsed), SelSeverity::Critical);
 
         // A record with a reserved record type (0x05) falls back to an OEM
         // dump instead of aborting the entire SEL read.
         let reserved_type = [0x02, 0x00, 0x05, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
-        let fallback = parse_sel_record(reserved_type, &mut raw_event_data);
+        let fallback = parse_sel_record(reserved_type, &mut wire);
         assert!(matches!(
             fallback,
             Entry::OemNotTimestamped { ty: 0x05, .. }

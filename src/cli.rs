@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use clap::error::ErrorKind;
 use clap::{Args, ColorChoice, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
+use ipmi_rs::app::auth::PrivilegeLevel;
 
 use crate::conn::Target;
 
@@ -216,6 +217,57 @@ pub enum Command {
 
     /// Send an arbitrary IPMI request for protocol diagnostics.
     Raw(RawArgs),
+}
+
+impl Command {
+    /// IPMI table G-1 and table 28-14. Only select a higher session level
+    /// for standard commands with an explicit requirement. In particular,
+    /// do not infer a privilege level for arbitrary raw or OEM requests.
+    pub fn session_privilege(&self) -> PrivilegeLevel {
+        use PrivilegeLevel::{Administrator, Operator, User};
+        match self {
+            Self::Lan(args) => match &args.action {
+                Some(LanAction::Set(_)) => Administrator,
+                _ => Operator,
+            },
+            Self::User(args) => match &args.action {
+                UserAction::List { .. } => Operator,
+                _ => Administrator,
+            },
+            Self::Boot(args) => match args.action {
+                Some(BootAction::Set {
+                    persistent: true, ..
+                }) => Administrator,
+                _ => Operator,
+            },
+            Self::Identify(_) => Operator,
+            Self::Bmc(args) if matches!(args.action, BmcAction::Reset { .. }) => Administrator,
+            Self::Sel(args)
+                if matches!(
+                    args.action,
+                    Some(SelAction::Clear { .. } | SelAction::Delete { .. })
+                ) =>
+            {
+                Operator
+            }
+            Self::Power(args)
+                if matches!(
+                    args.action,
+                    Some(
+                        PowerAction::On
+                            | PowerAction::Off
+                            | PowerAction::Cycle
+                            | PowerAction::Reset
+                            | PowerAction::Diag
+                            | PowerAction::Soft
+                    )
+                ) =>
+            {
+                Operator
+            }
+            _ => User,
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -478,8 +530,8 @@ pub struct RawArgs {
 
 #[derive(Args)]
 pub struct InventoryArgs {
-    /// Read only this logical FRU device ID.
-    #[arg(long, value_name = "ID")]
+    /// Read only this logical FRU device ID (0–254).
+    #[arg(long, value_name = "ID", value_parser = clap::value_parser!(u8).range(0..=254))]
     pub fru_id: Option<u8>,
 
     /// Export the selected FRU's raw image to this file (requires --fru-id).
@@ -571,7 +623,7 @@ pub enum SensorState {
     Unknown,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 pub struct SelArgs {
     #[command(subcommand)]
     pub action: Option<SelAction>,
@@ -1003,6 +1055,55 @@ pub enum PowerAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_commands_select_only_the_required_session_level() {
+        use PrivilegeLevel::{Administrator, Operator, User};
+        for (level, commands) in [
+            (
+                User,
+                &[
+                    "status",
+                    "power status",
+                    "power budget",
+                    "bmc selftest",
+                    "sel",
+                    "sensors",
+                    "raw 6 1",
+                ][..],
+            ),
+            (
+                Operator,
+                &[
+                    "lan",
+                    "boot show",
+                    "boot set pxe",
+                    "boot clear",
+                    "user list",
+                    "identify",
+                    "power cycle",
+                    "sel delete 5",
+                    "sel clear",
+                ],
+            ),
+            (
+                Administrator,
+                &[
+                    "bmc reset",
+                    "boot set pxe --persistent",
+                    "lan set --vlan-id 5",
+                    "user enable 3",
+                ],
+            ),
+        ] {
+            for line in commands {
+                let cli =
+                    Cli::try_parse_from(std::iter::once("ipmicfg").chain(line.split_whitespace()))
+                        .unwrap();
+                assert_eq!(cli.command.session_privilege(), level, "{line}");
+            }
+        }
+    }
 
     #[test]
     fn help_preserves_literal_arguments_and_errors() {

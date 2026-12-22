@@ -1,11 +1,56 @@
 //! DCMI 1.1 sections 6.1 and 6.6. Mode 1 reports milliseconds. Mode 2
 //! uses a rolling window advertised in capability parameter 5.
+use std::io;
+
+use ipmi_rs::connection::{Address, Channel};
+
 use super::{dword, field, timestamp, warning, word, Meter};
+use crate::conn::Conn;
 use crate::ui::{self, Align, Cell, Table};
 
 pub(super) const NETFN: u8 = 0x2c;
 pub(super) const GROUP: u8 = 0xdc;
+pub(super) const GET_READING: u8 = 0x02;
 pub(super) const GET_LIMIT: u8 = 0x03;
+
+#[derive(Clone, Copy)]
+pub(super) enum Controller {
+    Bmc,
+    Satellite(Address, Channel),
+}
+
+impl Controller {
+    /// DCMI 1.1 table 6-3, optional platform attributes (selector 3).
+    pub(super) fn discover(conn: &mut Conn) -> io::Result<Self> {
+        let reply = conn.send_raw(NETFN.into(), 1, vec![GROUP, 3])?;
+        if reply.netfn_raw() != NETFN + 1 || reply.cmd() != 1 {
+            return Err(io::Error::other("unrelated DCMI capabilities response"));
+        }
+        match reply.cc() {
+            0 => {}
+            // Some controllers implement only the power commands.
+            0x80 | 0xc1 | 0xcb | 0xcc => return Ok(Self::Bmc),
+            cc => {
+                return Err(io::Error::other(format!(
+                    "power controller discovery failed (0x{cc:02X})"
+                )))
+            }
+        }
+        let &[GROUP, _, _, _, address, channel_revision, ..] = reply.data() else {
+            return Err(io::Error::other("invalid DCMI power controller attributes"));
+        };
+        let channel = Channel::new(channel_revision >> 4)
+            .ok_or_else(|| io::Error::other("invalid DCMI power controller channel"))?;
+        match (address, channel) {
+            (0x20, Channel::Primary) => Ok(Self::Bmc),
+            (0, _) | (_, Channel::Current | Channel::System) => Err(io::Error::other(
+                "invalid DCMI power controller destination",
+            )),
+            _ if address & 1 != 0 => Err(io::Error::other("invalid DCMI power controller address")),
+            _ => Ok(Self::Satellite(Address(address), channel)),
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Sample {
@@ -34,7 +79,7 @@ impl Meter<'_> {
             None => [GROUP, 1, 0, 0],
             Some(period) => [GROUP, 2, period, 0],
         };
-        let response = self.get("DCMI Get Power Reading", NETFN, 0x02, &request, 18)?;
+        let response = self.get("DCMI Get Power Reading", NETFN, GET_READING, &request, 18)?;
         let data = response.data();
         if data[17] & 0x40 == 0 {
             return Err("DCMI power measurement is inactive".into());
@@ -133,7 +178,7 @@ impl Meter<'_> {
             field("Sampling period", format!("{} s", word(data, 12)));
             let action = match data[3] {
                 0 => "None".into(),
-                1 => "Hard power off".into(),
+                1 => "Hard power off and log to SEL".into(), // DCMI 1.1 Errata 1, E10
                 0x11 => "Log to SEL".into(),
                 other => format!("OEM or reserved (0x{other:02X})"),
             };

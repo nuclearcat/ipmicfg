@@ -15,10 +15,9 @@ pub(crate) use profile::run as run_profile;
 
 use ipmi_rs::app::GetDeviceId;
 use ipmi_rs::connection::NetFn;
-use time::format_description::well_known::Rfc3339;
-use time::OffsetDateTime;
 
 use crate::cmd::raw::hex_bytes;
+use crate::cmd::timestamp::BmcTime;
 use crate::conn::Conn;
 use crate::ui::{self, Align, Cell, Table};
 
@@ -27,7 +26,6 @@ const CMD_IRMC: u8 = 0xF5;
 pub(super) const IRMC_IANA: u32 = 0x002880;
 const FUJITSU_IANA_LE: [u8; 3] = [0x80, 0x28, 0x00];
 const GET_SEL_ENTRY_LONG_TEXT: u8 = 0x43;
-const FUJITSU_MANUFACTURER_IDS: [u32; 3] = [0x00000E, 0x000137, IRMC_IANA];
 
 // Documented maximum on Pilot-1 designs. It also keeps pagination exercised
 // and avoids assuming that every local IPMI driver accepts a 100-byte chunk.
@@ -120,7 +118,7 @@ pub fn decode_sel_entries(conn: &mut Conn, record_ids: &[u16], debug: bool) -> R
         let css = if entry.css { "yes" } else { "no" };
         table.row(vec![
             Cell::new(format!("0x{:04X}", entry.record_id)),
-            Cell::new(format_timestamp(entry.timestamp)),
+            Cell::new(BmcTime::from(entry.timestamp).to_string()),
             Cell::colored(severity, rendered_severity),
             Cell::new(css),
             Cell::new(format!("0x{:02X}", entry.record_type)),
@@ -133,7 +131,7 @@ pub fn decode_sel_entries(conn: &mut Conn, record_ids: &[u16], debug: bool) -> R
 }
 
 pub(crate) fn is_fujitsu_manufacturer(manufacturer_id: u32) -> bool {
-    FUJITSU_MANUFACTURER_IDS.contains(&manufacturer_id)
+    manufacturer_id == IRMC_IANA
 }
 
 pub(crate) fn fetch_long_text(
@@ -294,15 +292,6 @@ fn validate_chunk(
     Ok(())
 }
 
-fn format_timestamp(timestamp: u32) -> String {
-    match OffsetDateTime::from_unix_timestamp(i64::from(timestamp)) {
-        Ok(value) => value
-            .format(&Rfc3339)
-            .unwrap_or_else(|_| timestamp.to_string()),
-        Err(_) => timestamp.to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,9 +367,9 @@ mod tests {
     }
 
     #[test]
-    fn recognizes_known_fujitsu_manufacturer_ids() {
-        assert!(is_fujitsu_manufacturer(0x00000E));
-        assert!(is_fujitsu_manufacturer(0x000137));
+    fn selects_only_the_registered_irmc_manufacturer() {
+        assert!(!is_fujitsu_manufacturer(0x00000E));
+        assert!(!is_fujitsu_manufacturer(0x000137));
         assert!(is_fujitsu_manufacturer(0x002880));
         assert!(!is_fujitsu_manufacturer(0x0000B0));
     }

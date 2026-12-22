@@ -29,7 +29,7 @@ pub(crate) fn run(conn: &mut Conn, target: &Target, args: &FujitsuArgs) -> Resul
                     action: Some(PowerAction::Monitor(PowerSource { dcmi: true })),
                 },
             );
-            let components = readings(conn, false, |s| {
+            let components = readings(conn, false, |s, _| {
                 watts(s.sensor_units)
                     || matches!(s.ty, SensorType::PowerUnit | SensorType::PowerSupply)
             });
@@ -42,12 +42,11 @@ pub(crate) fn run(conn: &mut Conn, target: &Target, args: &FujitsuArgs) -> Resul
                 _ => Ok(()),
             }
         }
-        FujitsuArgs::Thermal { thresholds } => readings(conn, *thresholds, |s| {
+        FujitsuArgs::Thermal { thresholds } => readings(conn, *thresholds, |s, name| {
             matches!(
                 s.ty,
                 SensorType::Temperature | SensorType::Fan | SensorType::CoolingDevice
-            ) || (watts(s.sensor_units)
-                && s.sensor_id.to_string().to_ascii_lowercase().contains("fan"))
+            ) || (watts(s.sensor_units) && name.to_ascii_lowercase().contains("fan"))
         }),
         FujitsuArgs::Bios {
             get: Some(query),
@@ -68,7 +67,7 @@ fn watts(units: SensorUnits) -> bool {
 fn readings(
     conn: &mut Conn,
     thresholds: bool,
-    include: impl Fn(&SensorRecordCommon) -> bool,
+    include: impl Fn(&SensorRecordCommon, &str) -> bool,
 ) -> Result<(), String> {
     let args = SensorsArgs {
         thresholds,

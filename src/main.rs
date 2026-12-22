@@ -11,6 +11,7 @@ mod cli;
 mod cmd;
 mod conn;
 mod fru;
+mod sdr;
 mod ui;
 
 use cli::{Cli, Command};
@@ -62,8 +63,8 @@ fn run(cli: &Cli) -> Result<(), String> {
             return cmd::dell::import(args, path);
         }
     }
-    let mut conn =
-        Conn::connect(&target, cli.timeout()).map_err(|e| format!("failed to connect: {e}"))?;
+    let mut conn = Conn::connect(&target, cli.timeout(), cli.command.session_privilege())
+        .map_err(|e| format!("failed to connect: {e}"))?;
 
     match &cli.command {
         Command::Status => cmd::status::run(&mut conn),

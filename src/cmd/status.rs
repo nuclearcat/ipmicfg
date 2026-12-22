@@ -105,7 +105,7 @@ pub fn run(conn: &mut Conn) -> Result<(), String> {
             );
             let rendered = if sensors.crit > 0 {
                 ui::red(&rendered)
-            } else if sensors.warn > 0 {
+            } else if sensors.warn > 0 || sensors.unknown > 0 {
                 ui::yellow(&rendered)
             } else {
                 ui::green(&rendered)

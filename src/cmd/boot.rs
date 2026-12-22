@@ -49,6 +49,12 @@ fn show(conn: &mut Conn) -> Result<(), String> {
     if data.len() < 7 {
         return Err("Get System Boot Options returned a short boot-flags response".to_string());
     }
+    let returned = data[1] & 0x7f;
+    if returned != PARAM_BOOT_FLAGS {
+        return Err(format!(
+            "Get System Boot Options returned parameter {returned}, expected boot flags (5)"
+        ));
+    }
     let parameter_valid = data[1] & 0x80 == 0;
     let flags1 = data[2];
     let flags2 = data[3];
@@ -158,6 +164,10 @@ fn boot_selector_name(selector: u8) -> &'static str {
         0x04 => "diagnostic partition",
         0x05 => "CD/DVD",
         0x06 => "BIOS setup",
+        0x07 => "remote floppy/removable media",
+        0x08 => "remote CD/DVD",
+        0x09 => "primary remote media",
+        0x0B => "remote hard drive",
         0x0F => "removable media",
         _ => "reserved/unknown",
     }
@@ -177,6 +187,15 @@ mod tests {
 
     #[test]
     fn standard_boot_selectors() {
+        for selector in [7, 8, 9, 11] {
+            assert!(boot_selector_name(selector).contains("remote"));
+        }
+        crate::conn::mock::run(
+            &[(&[0, 9, 5, 0, 0], &[0, 1, 1, 0x80, 4, 0, 0, 0])],
+            |conn| {
+                assert!(show(conn).unwrap_err().contains("parameter 1"));
+            },
+        );
         assert_eq!(device_selector(BootDevice::Pxe), 1);
         assert_eq!(device_selector(BootDevice::Disk), 2);
         assert_eq!(device_selector(BootDevice::Optical), 5);
